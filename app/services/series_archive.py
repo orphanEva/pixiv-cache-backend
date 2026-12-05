@@ -49,6 +49,13 @@ class SeriesArchiveService:
             raise ValueError("Pixiv series returned no downloadable works")
         if len({int(item["id"]) for item in works}) != len(works):
             raise ValueError("Series discovery contains duplicate work IDs")
+        published_total = int(discovery.get("published_total") or len(works))
+        if len(works) < published_total:
+            raise ValueError(
+                f"Incomplete {series_type} series {series_id}: "
+                f"discovered {len(works)} of {published_total} published works; "
+                "some chapters may be unavailable or pagination incomplete"
+            )
         sid = str(series_id)
         # 合集按 (type, id) 定位；漫画、小说可使用相同远端 ID。
         series = await self.session.get(Series, {"type": series_type, "id": sid})
@@ -61,7 +68,7 @@ class SeriesArchiveService:
         series.caption = discovery.get("caption")
         series.author_id = str(discovery.get("author_id") or "0")[:32]
         series.author_name = str(discovery.get("author_name") or "")[:128]
-        series.published_total = int(discovery.get("published_total") or len(works))
+        series.published_total = published_total
         series.is_completed = bool(discovery.get("is_completed"))
         await self.session.flush()
 
