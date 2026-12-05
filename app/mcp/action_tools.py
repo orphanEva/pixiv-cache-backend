@@ -188,7 +188,7 @@ def register_action_tools(server: MCPServer, backend: BackendClient, *, read_onl
         restrict: Literal["public", "private"] = "public",
         include_illust: Boolean = True,
         include_novel: Boolean = True,
-        expand_series: Boolean = False,
+        expand_series: Boolean = True,
         interval_seconds: Interval = 21600,
         run_now: Boolean = True,
     ) -> dict[str, Any]:
