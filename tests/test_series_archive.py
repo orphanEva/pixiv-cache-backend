@@ -192,12 +192,12 @@ async def test_incomplete_series_discovery_rejected_before_database_writes(monke
     service = SeriesArchiveService(session, object(), queue)
     with pytest.raises(ValueError, match="discovered 1 of 3"):
         await service.enqueue(
-            "novel", 14044329, force_refresh=False,
+            "novel", 9001, force_refresh=False,
             discovery={
-                "series_id": 14044329,
+                "series_id": 9001,
                 "series_type": "novel",
                 "published_total": 3,
-                "works": [{"id": 25181800, "order": 1}],
+                "works": [{"id": 101, "order": 1}],
             },
         )
     session.get.assert_not_awaited()
