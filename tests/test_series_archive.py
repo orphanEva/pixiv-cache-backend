@@ -169,3 +169,37 @@ async def test_auto_expand_series_maps_not_found_to_http_404(monkeypatch):
         )
     assert caught.value.status_code == 404
     assert "no longer exists" in caught.value.detail
+
+
+def test_bookmark_source_enables_series_expansion_by_default():
+    from inspect import signature
+    from app.api.sync import upsert_bookmark_source
+
+    assert signature(upsert_bookmark_source).parameters["expand_series"].default.default is True
+
+
+@pytest.mark.asyncio
+async def test_incomplete_series_discovery_rejected_before_database_writes(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.services.series_archive import SeriesArchiveService
+
+    session = SimpleNamespace(get=AsyncMock(), commit=AsyncMock())
+    queue = SimpleNamespace(redis=object(), enqueue=AsyncMock())
+    monkeypatch.setattr(
+        "app.services.series_archive.require_writes_allowed", AsyncMock()
+    )
+    service = SeriesArchiveService(session, object(), queue)
+    with pytest.raises(ValueError, match="discovered 1 of 3"):
+        await service.enqueue(
+            "novel", 14044329, force_refresh=False,
+            discovery={
+                "series_id": 14044329,
+                "series_type": "novel",
+                "published_total": 3,
+                "works": [{"id": 25181800, "order": 1}],
+            },
+        )
+    session.get.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    queue.enqueue.assert_not_awaited()
