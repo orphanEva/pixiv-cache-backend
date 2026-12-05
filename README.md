@@ -94,7 +94,8 @@ All non-health routes require an `X-API-Key` header.
 - `GET /api/ops/jobs?status=dead`
 - `POST /api/ops/jobs/{job_id}/replay`
 - `POST /api/sync/sources/author/{user_id}`
-- `POST /api/sync/sources/bookmarks/{user_id}`
+- `POST /api/sync/sources/bookmarks/{user_id}` (defaults to `expand_series=true`; set `false` for individual bookmarks only)
+- `PATCH /api/sync/sources/{source_id}` with `{"expand_series": true}` enables expansion for an existing bookmark source, resets its scan frontier, and schedules a full scan if enabled. Existing series subscriptions then discover new chapters independently. A full scan can recheck previously archived works; no archive deletion is required.
 - `POST /api/sync/sources/watchlist/novel` (legacy novel-only watchlist)
 - `POST /api/sync/sources/followed-series` (novel/manga watched series)
 - `GET /api/sync/sources`
