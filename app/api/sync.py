@@ -147,7 +147,7 @@ async def upsert_bookmark_source(
     restrict: SyncRestrict = Query(SyncRestrict.PUBLIC),
     include_illust: bool = Query(True),
     include_novel: bool = Query(True),
-    expand_series: bool = Query(False),
+    expand_series: bool = Query(True, description="Archive and subscribe to complete series found in bookmarks."),
     interval_seconds: int = Query(21600, ge=300),
     run_now: bool = Query(True),
     session: AsyncSession = Depends(get_session),
