@@ -84,7 +84,22 @@ python -m app.mcp
 
 本地默认端口来自现有 Compose 配置：宿主机 `127.0.0.1:18081` 映射到 `api` 容器的 `8000`。如果后端运行在另一台机器，填写实际可访问的后端地址。
 
-## 容器方式
+## 单应用容器方式（推荐）
+
+默认 Compose 已将 API 与四个 worker 合并到 `api` 服务，MCP SDK 也已安装。
+无需另建 MCP 容器：MCP 客户端按需通过 Docker exec 启动 stdio 适配器。
+
+```text
+docker compose exec -T -e PIXIV_MCP_LIBRARY_ONLY=false api python -m scripts.run_mcp
+```
+
+参见 [单容器客户端配置](../examples/mcp-client-docker.json)，将 Compose 文件路径改成实际路径。
+适配器使用容器内部 API 地址与已有 API_KEY，不向 stdout 输出普通日志。
+不传 `PIXIV_MCP_LIBRARY_ONLY=false` 时仍是仅本地资料库模式。
+客户端必须能访问该 Docker daemon；远端客户端可保留上面的本机 stdio 安装方式连接 HTTP API。
+原独立 Dockerfile.mcp / docker-compose.mcp.yml 仅作可选的隔离部署兼容方案，不是默认部署所需。
+
+## 旧版独立适配器容器（可选）
 
 [Dockerfile.mcp](../Dockerfile.mcp) 使用独立的 `requirements-mcp.txt`，仅安装 MCP、HTTP 客户端和配置依赖，不安装后端的数据库驱动、PixivPy 或 FFmpeg。专用的 `Dockerfile.mcp.dockerignore` 只允许适配器源码与依赖清单进入构建上下文，排除 `.env`、归档媒体和虚拟环境。适配器通过现有 Compose 项目网络访问 `http://api:8000`。
 
