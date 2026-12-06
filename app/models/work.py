@@ -53,9 +53,9 @@ class SyncSourceType(str, enum.Enum):
     NOVEL_SERIES = "novel_series"
     MANGA_SERIES = "manga_series"
     FOLLOWED_SERIES = "followed_series"
-    FOLLOWED_AUTHORS = "followed_authors"
     # Preserve the legacy novel-only watchlist rows and HTTP route.
     WATCHLIST = "watchlist"
+    FOLLOWED_AUTHORS = "followed_authors"
 
 
 class SyncRestrict(str, enum.Enum):
