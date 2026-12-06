@@ -6,13 +6,16 @@ import logging
 import httpx
 from datetime import timedelta
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import func, select, tuple_
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.base import PixivClient
 from app.core.errors import PixivAuthError, PixivNotFoundError, PixivRemoteError, PixivUnavailableError
 from app.models.work import (
-    AccountMigrationState, PixivWork, SyncRestrict, SyncSource, SyncSourceType,
+    AccountMigrationState, AuthorRelation, PixivWork, SyncRestrict, SyncSource, SyncSourceType,
     WorkSource, WorkStatus, WorkType, work_identity,
 )
 from app.services.archive_jobs import ArchiveJobQueue
@@ -22,6 +25,10 @@ from app.services.work_sources import upsert_work_sources
 
 
 logger = logging.getLogger(__name__)
+
+
+class AuthorDiscoveryBudgetExhausted(Exception):
+    """Daily author creation budget reached; resume the same page tomorrow."""
 
 
 class SourceSyncService:
@@ -50,8 +57,11 @@ class SourceSyncService:
             if source.source_type == SyncSourceType.AUTHOR and not full and not source.scan_state_json:
                 last_success = source.last_success_at
                 now = now_utc()
-                if last_success is not None and now < last_success + timedelta(days=1):
-                    source.next_run_at = last_success + timedelta(days=1)
+                cooldown = timedelta(seconds=self.settings.author_sync_ttl_seconds)
+                if last_success is not None and now < last_success + cooldown:
+                    source.next_run_at = last_success + cooldown
+                    logger.info("author_sync_cooldown", extra={
+                        "source_id": source_id, "next_run_at": source.next_run_at})
                     await self.session.commit()
                     return {"source_id": source_id, "complete": True,
                             "skipped": True, "reason": "author_cooldown"}
@@ -69,6 +79,20 @@ class SourceSyncService:
                 state = {"full": bool(full), "lanes": {}, "expanded_series": []}
             state["lanes"] = dict(state.get("lanes") or {})
             effective_full = bool(state.get("full"))
+            # Persist the starting state if an author discovery budget interrupts
+            # the first page; do not advance its cursor until all work is done.
+            source.scan_state_json = {**state, "lanes": dict(state["lanes"])}
+            discover_bookmark_author = None
+            if (self.settings.author_graph_enabled and source.source_type == SyncSourceType.BOOKMARKS
+                    and source.remote_user_id == "self" and self_account_id is not None):
+                async def discover_bookmark_author(item):
+                    owner = getattr(item, "author_id", None)
+                    if owner and owner != int(self_account_id):
+                        await self._discover_related_author(
+                            int(self_account_id), owner, "bookmark", 1, source)
+                    elif owner is None:
+                        logger.warning("bookmark_author_missing", extra={
+                            "source_id": source_id, "pixiv_id": item.pixiv_id})
             expanded = set(state.get("expanded_series") or [])
             totals = {"discovered": 0, "archive_jobs": 0, "skipped_fresh": 0,
                       "pages": 0, "stopped_at_frontier": False}
@@ -98,14 +122,26 @@ class SourceSyncService:
                     lambda params, method=fetch: method(source, remote_user_id, params),
                     set(str(v) for v in (previous.get(name) or [])),
                     full=effective_full, source_id=source_id, state=lane,
-                    strict_remote_check=(effective_full or name not in previous),
+                    strict_remote_check=(effective_full or (source.source_type != SyncSourceType.AUTHOR and name not in previous)),
                     checkpoint=checkpoint, page_budget=budget,
                     expand_series=(source.source_type == SyncSourceType.BOOKMARKS
                                    and bool(source.expand_series)),
                     expanded_series=expanded, source_interval=source.interval_seconds,
+                    discover_author=discover_bookmark_author,
                 )
                 self._merge_totals(totals, result)
             complete = all(state["lanes"].get(name, {}).get("complete") for name, _ in lanes)
+            if (complete and self.settings.author_graph_enabled
+                    and source.source_type == SyncSourceType.AUTHOR
+                    and source.author_graph_depth is not None
+                    and source.author_graph_depth < self.settings.author_graph_max_depth):
+                graph = await self._scan_author_relations(
+                    source, remote_user_id, state,
+                    page_budget=max(0, self.settings.sync_max_pages_per_run - totals["pages"]))
+                complete = graph["complete"]
+                totals["pages"] += graph["pages"]
+                totals["archive_jobs"] += graph["archive_jobs"]
+                totals["related_authors"] = graph["related_authors"]
             if complete:
                 next_frontier = dict(previous)
                 for name, _ in lanes:
@@ -113,7 +149,7 @@ class SourceSyncService:
                 source.frontier_json = next_frontier
                 source.scan_state_json = None
                 source.last_success_at = now_utc()
-                delay = max(86400 if source.source_type == SyncSourceType.AUTHOR else 60,
+                delay = max(self.settings.author_sync_ttl_seconds if source.source_type == SyncSourceType.AUTHOR else 60,
                             int(source.interval_seconds))
             else:
                 source.scan_state_json = {**state, "lanes": dict(state["lanes"])}
@@ -131,6 +167,17 @@ class SourceSyncService:
                 ),
                 "frontier": source.frontier_json or {}, "scan_state": source.scan_state_json,
             }
+        except AuthorDiscoveryBudgetExhausted:
+            now = now_utc()
+            tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            source.next_run_at = tomorrow
+            source.last_error = None
+            await self.session.commit()
+            logger.info("author_discovery_budget_deferred", extra={
+                "source_id": source_id, "next_run_at": tomorrow,
+                "daily_limit": self.settings.author_graph_max_new_per_day})
+            return {"source_id": source_id, "complete": False,
+                    "reason": "author_daily_budget", "next_run_at": tomorrow.isoformat()}
         except Exception as exc:
             await self.session.rollback()
             source = await self.session.get(SyncSource, source_id)
@@ -312,6 +359,7 @@ class SourceSyncService:
         state = dict(source.scan_state_json or {})
         if state.get("mode") != "followed_authors":
             state = {"mode": "followed_authors", "next_params": None}
+        source.scan_state_json = dict(state)
         cursor = state.get("next_params")
         pages = discovered = created = existing_count = 0
         complete = False
@@ -326,10 +374,9 @@ class SourceSyncService:
             for author_id in unique_ids:
                 if author_id == account_id:
                     continue
-                _, is_new = await self._ensure_author_subscription(
-                    author_id, include_illust=source.include_illust,
-                    include_novel=source.include_novel,
-                    interval=source.interval_seconds)
+                is_new = await self._discover_related_author(
+                    account_id, author_id, "follow_private" if source.restrict_mode == SyncRestrict.PRIVATE
+                    else "follow_public", 1, source)
                 discovered += 1
                 created += int(is_new)
                 existing_count += int(not is_new)
@@ -346,6 +393,9 @@ class SourceSyncService:
                 else self.settings.sync_resume_delay_seconds))
             source.last_error = None
             await self.session.commit()
+            logger.info("followed_authors_page", extra={
+                "source_id": source.id, "pages": pages, "discovered": discovered,
+                "created_subscriptions": created, "complete": complete})
             if complete:
                 break
             if self.settings.sync_page_delay_seconds > 0:
@@ -355,26 +405,145 @@ class SourceSyncService:
                 "pages": pages, "discovered_authors": discovered,
                 "created_subscriptions": created, "existing_subscriptions": existing_count}
 
+    async def _discover_related_author(
+        self, parent_id: int, author_id: int, relation: str, depth: int, source: SyncSource
+    ) -> bool:
+        if author_id <= 0 or author_id == parent_id:
+            return False
+        _, is_new = await self._ensure_author_subscription(
+            author_id, include_illust=source.include_illust,
+            include_novel=source.include_novel, interval=source.interval_seconds, depth=depth)
+        await self._record_author_relation(parent_id, author_id, relation)
+        logger.info("author_discovered" if is_new else "author_discovery_reused", extra={
+            "source_id": source.id, "author_id": author_id, "parent_author_id": parent_id,
+            "relation": relation, "author_depth": depth})
+        return is_new
+
+    async def _record_author_relation(self, parent_id: int, author_id: int, relation: str) -> None:
+        values = {"source_author_id": str(parent_id), "target_author_id": str(author_id),
+                  "relation": relation, "last_seen_at": now_utc()}
+        dialect = self.session.get_bind().dialect.name
+        if dialect == "mysql":
+            stmt = mysql_insert(AuthorRelation).values(**values)
+            stmt = stmt.on_duplicate_key_update(last_seen_at=stmt.inserted.last_seen_at)
+        elif dialect == "sqlite":
+            stmt = sqlite_insert(AuthorRelation).values(**values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["source_author_id", "target_author_id", "relation"],
+                set_={"last_seen_at": values["last_seen_at"]})
+        else:
+            raise RuntimeError("Unsupported author relation database dialect")
+        await self.session.execute(stmt)
+
     async def _ensure_author_subscription(
-        self, author_id: int, *, include_illust: bool, include_novel: bool, interval: int
+        self, author_id: int, *, include_illust: bool, include_novel: bool, interval: int,
+        depth: int = 1,
     ) -> tuple[SyncSource, bool]:
-        """Reuse the author ID identity, never re-enable or force an existing source."""
-        existing = (await self.session.execute(select(SyncSource).where(
+        """Reuse canonical author sources; never force or re-enable existing ones."""
+        query = select(SyncSource).where(
             SyncSource.source_type == SyncSourceType.AUTHOR,
             SyncSource.remote_user_id == str(author_id),
-            SyncSource.restrict_mode == SyncRestrict.PUBLIC))).scalar_one_or_none()
+            SyncSource.restrict_mode == SyncRestrict.PUBLIC)
+        existing = (await self.session.execute(query)).scalar_one_or_none()
         if existing is not None:
+            previous_depth = getattr(existing, "author_graph_depth", None)
+            if previous_depth is None or depth < previous_depth:
+                existing.author_graph_depth = depth
             return existing, False
-        # A cached work proves the author is known, not that every work was
-        # discovered. Without a successful author scan, create a new subscription.
+        now = now_utc()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        created_today = (await self.session.execute(select(func.count()).select_from(SyncSource).where(
+            SyncSource.source_type == SyncSourceType.AUTHOR,
+            SyncSource.author_graph_depth.is_not(None),
+            SyncSource.created_at >= midnight))).scalar_one()
+        if created_today >= self.settings.author_graph_max_new_per_day:
+            raise AuthorDiscoveryBudgetExhausted()
         subscription = SyncSource(
             source_type=SyncSourceType.AUTHOR, remote_user_id=str(author_id),
             restrict_mode=SyncRestrict.PUBLIC, include_illust=include_illust,
             include_novel=include_novel, expand_series=False, enabled=True,
-            interval_seconds=max(86400, int(interval)), next_run_at=now_utc())
-        self.session.add(subscription)
-        await self.session.flush()
+            author_graph_depth=depth, created_at=now,
+            interval_seconds=max(self.settings.author_sync_ttl_seconds, int(interval)),
+            next_run_at=now)
+        try:
+            async with self.session.begin_nested():
+                self.session.add(subscription)
+                await self.session.flush()
+        except IntegrityError:
+            existing = (await self.session.execute(query.with_for_update())).scalar_one_or_none()
+            if existing is None:
+                raise
+            if existing.author_graph_depth is None or depth < existing.author_graph_depth:
+                existing.author_graph_depth = depth
+            return existing, False
         return subscription, True
+
+    async def _scan_author_relations(
+        self, source: SyncSource, author_id: int, state: dict, *, page_budget: int
+    ) -> dict:
+        """After own works, read public bookmarks/follows with durable lane cursors."""
+        depth = source.author_graph_depth + 1
+        graph = dict(state.get("graph") or {})
+        lanes = []
+        if self.settings.author_graph_from_bookmarks:
+            if source.include_illust:
+                lanes.append(("bookmark_illust", self.client.discover_bookmark_illusts))
+            if source.include_novel:
+                lanes.append(("bookmark_novel", self.client.discover_bookmark_novels))
+        if self.settings.author_graph_from_following:
+            lanes.append(("following", self.client.discover_author_following))
+        pages = jobs = related = 0
+        for name, fetch in lanes:
+            lane = dict(graph.get(name) or {})
+            while not lane.get("complete") and pages < page_budget:
+                cursor = lane.get("next_params")
+                try:
+                    if name == "following":
+                        ids, next_params = await fetch(author_id, cursor)
+                        items = []
+                    else:
+                        page = await fetch(author_id, "public", cursor)
+                        items = page.items
+                        ids = [item.author_id for item in items if item.author_id]
+                        next_params = page.next_params
+                except (PixivNotFoundError, httpx.HTTPStatusError) as exc:
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 404:
+                        raise
+                    logger.warning("author_relation_unavailable", extra={
+                        "source_id": source.id, "author_id": author_id, "relation": name})
+                    lane = {"complete": True, "unavailable": True}
+                    graph[name] = lane
+                    state["graph"] = dict(graph)
+                    source.scan_state_json = {**state, "lanes": dict(state["lanes"])}
+                    await self.session.commit()
+                    break
+                if next_params and next_params == cursor:
+                    raise PixivRemoteError("Author relation pagination did not advance")
+                for target in sorted(set(ids)):
+                    if target != author_id:
+                        await self._discover_related_author(
+                            author_id, target, "follow_public" if name == "following" else "bookmark",
+                            depth, source)
+                        related += 1
+                # Save bookmarked works as well as discovering their owners.
+                if items:
+                    page_jobs, _ = await self._queue_works(items, source.id, strict_remote_check=False)
+                    jobs += page_jobs
+                pages += 1
+                lane = {"complete": not next_params, "next_params": next_params}
+                graph[name] = lane
+                state["graph"] = dict(graph)
+                source.scan_state_json = {**state, "lanes": dict(state["lanes"])}
+                source.next_run_at = now_utc() + timedelta(seconds=self.settings.sync_resume_delay_seconds)
+                await self.session.commit()
+                logger.info("author_relation_page", extra={
+                    "source_id": source.id, "author_id": author_id, "relation": name,
+                    "author_depth": depth, "count": len(ids), "queued": jobs,
+                    "complete": lane["complete"]})
+                if not lane["complete"] and self.settings.sync_page_delay_seconds > 0:
+                    await asyncio.sleep(self.settings.sync_page_delay_seconds)
+        return {"complete": all(graph.get(name, {}).get("complete") for name, _ in lanes),
+                "pages": pages, "archive_jobs": jobs, "related_authors": related}
 
     async def _run_followed_series_source(self, source: SyncSource, *, full: bool = False) -> dict:
         """Import the Web account's watched series as independent subscriptions."""
@@ -428,7 +597,7 @@ class SourceSyncService:
         source_id: int | None = None, state: dict | None = None,
         checkpoint=None, page_budget: int | None = None, expand_series: bool = False,
         expanded_series: set[str] | None = None, source_interval: int = 21600,
-        strict_remote_check: bool | None = None,
+        strict_remote_check: bool | None = None, discover_author=None,
     ) -> dict:
         progress = dict(state or {})
         # First scans and explicit full scans must inspect upstream even when a
@@ -466,6 +635,9 @@ class SourceSyncService:
                 selected, source_id, strict_remote_check=strict)
             jobs += page_jobs
             skipped += page_skipped
+            if discover_author is not None:
+                for item in selected:
+                    await discover_author(item)
             if expand_series:
                 for item in selected:
                     await self._expand_bookmark_series(
@@ -479,6 +651,9 @@ class SourceSyncService:
                         "strict_remote_check": strict}
             if checkpoint is not None:
                 await checkpoint(progress)
+            logger.info("source_scan_page", extra={
+                "source_id": source_id, "pages": pages, "discovered": len(selected),
+                "queued": page_jobs, "skipped_fresh": page_skipped, "complete": complete})
             if not complete and pages < budget and self.settings.sync_page_delay_seconds > 0:
                 await asyncio.sleep(self.settings.sync_page_delay_seconds)
         return {"frontier": new_frontier, "discovered": discovered, "archive_jobs": jobs,
