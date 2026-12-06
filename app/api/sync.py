@@ -184,6 +184,23 @@ async def upsert_series_source(
     )
 
 
+@router.post("/sources/followed-authors")
+async def upsert_followed_authors_source(
+    restrict: SyncRestrict = Query(SyncRestrict.PUBLIC),
+    include_illust: bool = Query(True),
+    include_novel: bool = Query(True),
+    interval_seconds: int = Query(21600, ge=300),
+    run_now: bool = Query(True),
+    session: AsyncSession = Depends(get_session),
+):
+    """Continuously discover the authenticated App account's followed authors."""
+    return await _upsert_source(
+        session, source_type=SyncSourceType.FOLLOWED_AUTHORS, remote_user_id="self",
+        restrict=restrict, include_illust=include_illust, include_novel=include_novel,
+        interval_seconds=interval_seconds, run_now=run_now,
+    )
+
+
 @router.post("/sources/followed-series")
 async def upsert_followed_series_source(
     include_novel: bool = Query(True),
