@@ -44,6 +44,8 @@ class SourceSyncService:
             if source.source_type in {SyncSourceType.NOVEL_SERIES, SyncSourceType.MANGA_SERIES}:
                 return await self._run_series_source(source, full=full)
             if source.source_type == SyncSourceType.FOLLOWED_AUTHORS:
+                if self_account_id is None:
+                    raise ValueError("Followed authors source requires self")
                 return await self._run_followed_authors_source(source, int(self_account_id))
             if source.source_type == SyncSourceType.AUTHOR and not full and not source.scan_state_json:
                 last_success = source.last_success_at
