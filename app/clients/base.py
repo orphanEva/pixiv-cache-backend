@@ -39,6 +39,11 @@ class PixivClient(ABC):
     ) -> tuple[list[int], dict | None]:
         raise NotImplementedError
 
+    async def discover_author_following(
+        self, user_id: int, next_params: dict | None = None
+    ) -> tuple[list[int], dict | None]:
+        raise NotImplementedError
+
     async def discover_author_illusts(
         self, user_id: int, next_params: dict | None = None
     ) -> DiscoveryPage:
