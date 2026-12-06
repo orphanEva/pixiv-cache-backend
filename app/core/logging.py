@@ -18,7 +18,8 @@ source_id_ctx: contextvars.ContextVar[int | None] = contextvars.ContextVar("sour
 def redact(message: str) -> str:
     """避免在日志中记录后端密钥、Pixiv Token/Cookie。"""
     settings = get_settings()
-    for value in (settings.api_key, settings.pixiv_refresh_token, settings.pixiv_cookie):
+    for value in (settings.api_key, settings.pixiv_refresh_token, settings.pixiv_cookie,
+                  settings.database_url, settings.redis_url, os.getenv("PIXIV_MCP_API_KEY", "")):
         if value and len(value) >= 8:
             message = message.replace(value, "[REDACTED]")
     return message
@@ -53,7 +54,16 @@ class JsonFormatter(logging.Formatter):
             payload["source_id"] = source_id_ctx.get()
         if record.exc_info:
             payload["exception"] = redact(self.formatException(record.exc_info))
-        return redact(json.dumps(payload, ensure_ascii=False, default=str))
+        # Redact before serialization, preserving valid JSON even for quotes or backslashes.
+        def clean(value):
+            if isinstance(value, str):
+                return redact(value)
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            return value
+        return json.dumps(clean(payload), ensure_ascii=False, default=str)
 
 def configure_logging(level: int | None = None) -> None:
     settings = get_settings()
