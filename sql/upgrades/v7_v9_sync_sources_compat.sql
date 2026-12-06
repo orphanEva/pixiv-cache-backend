@@ -10,7 +10,7 @@ BEGIN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='sync source compatibility patch requires schema_version 7, 8 or 9';
   END IF;
   IF EXISTS (SELECT 1 FROM sync_sources
-      WHERE CAST(type AS CHAR) NOT IN ('author','bookmarks','novel_series','manga_series','followed_series','watchlist')) THEN
+      WHERE CAST(type AS CHAR) NOT IN ('author','bookmarks','novel_series','manga_series','followed_series','watchlist','followed_authors')) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Unknown sync source type; review before changing the enum';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM information_schema.COLUMNS
@@ -24,7 +24,7 @@ BEGIN
       COMMENT '未完成扫描的分页游标、候选边界和全量模式；完成后清空' AFTER frontier_json;
   END IF;
   ALTER TABLE sync_sources
-    MODIFY COLUMN type ENUM('author','bookmarks','novel_series','manga_series','followed_series','watchlist') NOT NULL COMMENT '同步源类型：作者、收藏、小说合集、漫画合集、追更清单或兼容旧小说追更',
+    MODIFY COLUMN type ENUM('author','bookmarks','novel_series','manga_series','followed_series','watchlist','followed_authors') NOT NULL COMMENT '同步源类型：作者、收藏、小说合集、漫画合集、追更清单或兼容旧小说追更',
     MODIFY COLUMN remote_user_id VARCHAR(32) NOT NULL COMMENT '远端用户或合集 ID；self 表示相应凭据的当前账号';
 END$$
 DELIMITER ;
