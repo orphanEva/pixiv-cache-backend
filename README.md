@@ -232,7 +232,7 @@ response, a series request fails instead of claiming a partial collection is com
 Single-item download remains available with `expand_series=false`.
 
 JSON logs include request IDs, durations, archive and series events; view them with
-`docker compose logs -f api worker`. Optional per-process rotating file logs can
+`docker compose logs -f api`. Optional per-process rotating file logs can
 be enabled with `LOG_FILE` (do not share one log file between multiple processes).
 
 ## v1.1 stability controls
@@ -359,7 +359,7 @@ restore, stop request/worker containers first and provide a privileged
 `MAINTENANCE_DATABASE_URL` capable of recreating archive tables:
 
 ```sh
-docker compose stop api worker sync maintenance
+docker compose stop api
 docker compose run --rm api python -m app.maintenance.backup restore \
   /data/pixiv/.backups/daily --confirm-destructive-restore
 docker compose up -d
@@ -619,7 +619,7 @@ curl -X POST -H "X-API-Key: $API_KEY" \
 ### Followed authors and author cooldown
 
 Existing schema v9 databases must first apply the targeted
-`sql/upgrades/v9_followed_authors.sql` patch after backing up and stopping
+`sql/upgrades/v9_followed_authors.sql` and `sql/upgrades/v9_author_graph.sql` patches after backing up and stopping
 all API/worker processes. Do not rerun the new-install schema.
 
 `POST /api/sync/sources/followed-authors?restrict=public` discovers the
@@ -635,6 +635,88 @@ discovery/queueing, not completion of all archive jobs.
 
 Unfollowing does not delete works or disable independently created author
 sources. Stop individual authors through the existing PATCH source endpoint.
-This feature does not recursively traverse other authors' follows or bookmarks
-and makes no remote bookmark/follow changes. The existing periodic work recheck
+Recursive public relationship discovery is optional (see below) and makes no remote bookmark/follow changes. The existing periodic work recheck
 continues to handle edits to older works.
+
+
+## Unified container and author relationship discovery
+
+For an existing v9 database, stop the previous application processes and back
+up MySQL and media. Apply both targeted upgrades in order, using a MySQL
+administrator and the existing database:
+
+```sh
+mysql -h MYSQL_HOST -u ADMIN -p pixiv_archive < sql/upgrades/v9_followed_authors.sql
+mysql -h MYSQL_HOST -u ADMIN -p pixiv_archive < sql/upgrades/v9_author_graph.sql
+```
+
+Do not run the fresh-install DDL against an existing database. The schema
+version remains 9; these patches add one enum value, a nullable author depth
+column and the author relation table. Keep the existing .env, storage mount
+and Redis volume. After updating the repository:
+
+```sh
+docker compose config --quiet
+docker compose up -d --build --remove-orphans
+docker compose ps
+docker compose logs -f --tail=100 api
+```
+
+The application service is still named `api`, but contains API, archive,
+sync, media and integrity processes. A supervisor forwards shutdown signals
+and exits if a child exits unexpectedly, allowing Docker to restart the
+application. Redis remains a separate service; MySQL remains external.
+Never use `docker compose down -v` to upgrade.
+
+Persistent JSON logs are in `./logs/` (api, archive, sync, media, integrity
+and supervisor .jsonl files); each rotates according to LOG_MAX_BYTES and
+LOG_BACKUP_COUNT. Docker stdout also rotates. The supervisor sets one
+LOG_FILE per component. Each job log contains its component and job ID;
+sync logs include source ID, author, relation, page counters and elapsed
+time where applicable. Keep logs private even with credential redaction.
+
+MCP is installed inside the application image. From a local Docker-capable
+MCP client use:
+
+```sh
+docker compose exec -T -e PIXIV_MCP_LIBRARY_ONLY=false api python -m scripts.run_mcp
+```
+
+This starts stdio inside the existing container on demand, with the internal
+API URL and existing API_KEY. Do not use -t or redirect stdout to logs.
+Library-only remains the default unless explicitly disabled.
+
+Author discovery defaults to a conservative opt-in. In the existing .env:
+
+```dotenv
+AUTHOR_SYNC_TTL_SECONDS=86400
+AUTHOR_GRAPH_ENABLED=true
+AUTHOR_GRAPH_MAX_DEPTH=2
+AUTHOR_GRAPH_FROM_BOOKMARKS=true
+AUTHOR_GRAPH_FROM_FOLLOWING=true
+AUTHOR_GRAPH_MAX_NEW_PER_DAY=100
+```
+
+Depth 1 means authors discovered from your own followed authors or own
+bookmark sources; depth 2 also creates subscriptions for authors discovered
+from those authors' public bookmarks and follows. Their bookmarked works
+are archived too. Authors at the configured depth boundary archive their
+own works but do not expand relationships. New automatic author
+subscriptions are capped per UTC day (including direct followed authors);
+the current page remains checkpointed when the cap is reached, and resumes
+the next UTC day. Existing subscriptions are reused, even when reached by
+multiple paths; self-references are skipped, shortest observed depth is
+retained, and disabled sources remain disabled. The automatic author
+cooldown applies after a successful complete scan; explicit full scans
+bypass the cooldown. Relation scanning is part of the author scan, so
+a deferred relation page may delay completion of that author's cycle.
+Old works continue to use existing periodic rechecks.
+
+The `author_relations` table records observed edges and last seen time.
+It is historical, not a complete live graph of current relationships.
+Only other authors' public lists are read; own private follows require a
+separate source with restrict=private. No automatic remote follows or
+bookmarks are created. To discover authors from historical own bookmarks
+after enabling the graph, request one full scan for that bookmark source.
+Disabling graph expansion does not disable previously created subscriptions
+or delete stored works.
