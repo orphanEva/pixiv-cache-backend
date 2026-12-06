@@ -249,6 +249,7 @@ class SyncSource(Base):
     include_illust: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     include_novel: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     expand_series: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    author_graph_depth: Mapped[int | None] = mapped_column(Integer, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     interval_seconds: Mapped[int] = mapped_column(
         Integer().with_variant(MYSQL_INTEGER(unsigned=True), "mysql"),
@@ -276,6 +277,15 @@ class SyncSource(Base):
         Index("idx_sync_due", "enabled", "next_run_at"),
     )
 
+
+
+class AuthorRelation(Base):
+    """Observed author-to-author discovery edges, not remote write actions."""
+    __tablename__ = "author_relations"
+    source_author_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    target_author_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    relation: Mapped[str] = mapped_column(String(16), primary_key=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class WorkSource(Base):
