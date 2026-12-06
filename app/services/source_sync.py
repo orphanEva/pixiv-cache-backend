@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+
+import httpx
 from datetime import timedelta
 
 from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.base import PixivClient
-from app.core.errors import PixivAuthError, PixivRemoteError, PixivUnavailableError
+from app.core.errors import PixivAuthError, PixivNotFoundError, PixivRemoteError, PixivUnavailableError
 from app.models.work import (
     AccountMigrationState, PixivWork, SyncRestrict, SyncSource, SyncSourceType,
     WorkSource, WorkStatus, WorkType, work_identity,
@@ -16,6 +19,9 @@ from app.services.archive_jobs import ArchiveJobQueue
 from app.services.cache_service import now_utc
 from app.services.sync_jobs import SyncJobQueue
 from app.services.work_sources import upsert_work_sources
+
+
+logger = logging.getLogger(__name__)
 
 
 class SourceSyncService:
@@ -431,7 +437,16 @@ class SourceSyncService:
         series_type = "novel" if item.work_type == WorkType.NOVEL else "manga"
         series_id = getattr(item, "series_id", None)
         if not series_id:
-            detected = await self.client.detect_series(item.work_type, item.pixiv_id)
+            try:
+                detected = await self.client.detect_series(item.work_type, item.pixiv_id)
+            except (PixivNotFoundError, httpx.HTTPStatusError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 404:
+                    raise
+                logger.warning("series_detection_not_found", extra={
+                    "pixiv_id": item.pixiv_id, "work_type": item.work_type.value,
+                    "source_id": source_id,
+                })
+                return
             if detected:
                 series_type, series_id = detected
         if not series_id:
