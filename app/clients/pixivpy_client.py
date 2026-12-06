@@ -664,13 +664,25 @@ class PixivPyClient(PixivClient):
     async def discover_followed_authors(
         self, user_id: int, restrict: str, next_params: dict | None = None
     ) -> tuple[list[int], dict | None]:
-        """Read the authenticated account's following list (no remote writes)."""
+        """Read own following list, binding each request to the current account."""
+        return await self._discover_following_page(user_id, restrict, next_params, user_id)
+
+    async def discover_author_following(
+        self, user_id: int, next_params: dict | None = None
+    ) -> tuple[list[int], dict | None]:
+        """Read only another author's public following list."""
+        return await self._discover_following_page(user_id, "public", next_params, None)
+
+    async def _discover_following_page(
+        self, user_id: int, restrict: str, next_params: dict | None,
+        expected_user_id: int | None,
+    ) -> tuple[list[int], dict | None]:
         if restrict not in {"public", "private"}:
             raise ValueError("Invalid following visibility")
         offset = (next_params or {}).get("offset")
         result = await self._call(
             self.api.user_following, user_id, restrict=restrict, offset=offset,
-            _expected_user_id=user_id,
+            _expected_user_id=expected_user_id,
         )
         data = to_dict(result)
         if not isinstance(data, dict) or not isinstance(data.get("user_previews"), list):
@@ -759,8 +771,12 @@ class PixivPyClient(PixivClient):
             series = raw.get('series') or {}
             series_id = str(series['id']) if isinstance(series, dict) and series.get('id') else None
             series_type = ('novel' if work_type == WorkType.NOVEL else 'manga') if series_id and work_type in {WorkType.NOVEL, WorkType.MANGA} else None
+            user = raw.get("user") or {}
+            author = user.get("id") if isinstance(user, dict) else None
+            author_id = int(author) if not isinstance(author, bool) and str(author).isdigit() and int(author) > 0 else None
             items.append(
                 DiscoveredWork(
+                    author_id=author_id,
                     pixiv_id=int(raw["id"]),
                     work_type=work_type,
                     series_id=series_id if series_type else None,
