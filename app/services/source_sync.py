@@ -83,7 +83,8 @@ class SourceSyncService:
             # the first page; do not advance its cursor until all work is done.
             source.scan_state_json = {**state, "lanes": dict(state["lanes"])}
             discover_bookmark_author = None
-            if (self.settings.author_graph_enabled and source.source_type == SyncSourceType.BOOKMARKS
+            if (self.settings.author_graph_enabled and self.settings.author_graph_from_bookmarks
+                    and source.source_type == SyncSourceType.BOOKMARKS
                     and source.remote_user_id == "self" and self_account_id is not None):
                 async def discover_bookmark_author(item):
                     owner = getattr(item, "author_id", None)
