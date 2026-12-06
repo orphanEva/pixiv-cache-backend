@@ -36,6 +36,8 @@ async def test_grouped_pagination_and_search_keep_namespaces(archive):
         session.add(SeriesMember(series_type="novel",series_id="10",work_id="999",series_order=999,status="queued"))
         await session.commit()
         result = await chapters("novel","10",page=1,page_size=50,session=session)
-        assert result["items"][-1]["pixiv_id"] == "999"
-        assert not result["items"][-1]["accessible"]
+        missing = next(x for x in result["items"] if x["pixiv_id"] == "999")
+        assert not missing["accessible"]
+        ordered = [x["series_order"] for x in result["items"] if x["series_order"] is not None]
+        assert ordered == sorted(ordered)
         assert all(x["pixiv_id"] != "702" or not x["archived"] for x in result["items"])

@@ -44,7 +44,7 @@ def group_query(kind=None, q=None, author_id=None, tag=None, grouping="all", sea
                    func.max(W.cached_at).label("recent"), func.min(W.id).label("representative"),
                    func.min(W.work_kind).label("representative_kind"))
             .select_from(W).outerjoin(S, and_(S.id == W.series_id, S.type == W.series_type))
-            .where(*conditions).group_by(entity, namespace, identifier))
+            .where(*conditions).group_by("entity", "namespace", "identifier"))
 
 
 @router.get("/browse")
