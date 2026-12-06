@@ -223,6 +223,28 @@ def register_action_tools(server: MCPServer, backend: BackendClient, *, read_onl
         })
 
     @tool(_CONFIG_WRITE)
+    async def upsert_followed_authors_source(
+        restrict: Literal["public", "private"] = "public",
+        include_illust: Boolean = True,
+        include_novel: Boolean = True,
+        interval_seconds: Interval = 21600,
+        run_now: Boolean = True,
+    ) -> dict[str, Any]:
+        """Import own followed authors and archive their works locally.
+
+        A separate source is needed for private follows. New authors become
+        persistent local author subscriptions; existing subscriptions are
+        preserved. No remote follows or bookmarks are created. Does not
+        recursively scan authors' bookmarks or follows.
+        """
+        _require_category(include_illust, include_novel)
+        return await backend.request("POST", "/api/sync/sources/followed-authors", params={
+            "restrict": restrict, "include_illust": include_illust,
+            "include_novel": include_novel, "interval_seconds": interval_seconds,
+            "run_now": run_now,
+        })
+
+    @tool(_CONFIG_WRITE)
     async def upsert_followed_series_source(
         include_novel: Boolean = True,
         include_manga: Boolean = True,
