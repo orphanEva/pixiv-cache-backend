@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import os
 import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -11,6 +12,8 @@ from pathlib import Path
 from app.core.config import get_settings
 
 request_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+job_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("job_id", default="-")
+source_id_ctx: contextvars.ContextVar[int | None] = contextvars.ContextVar("source_id", default=None)
 
 def redact(message: str) -> str:
     """避免在日志中记录后端密钥、Pixiv Token/Cookie。"""
@@ -26,6 +29,9 @@ class JsonFormatter(logging.Formatter):
             "ts": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
+            "component": os.getenv("PIXIV_LOG_COMPONENT", record.name),
+            "pid": record.process,
+            "job_id": job_id_ctx.get(),
             "message": redact(record.getMessage()),
             "request_id": request_id_ctx.get(),
         }
@@ -33,14 +39,21 @@ class JsonFormatter(logging.Formatter):
             "pixiv_id", "work_type", "source", "version", "job_id",
             "series_id", "series_type", "kind", "queued", "count",
             "deduplicated", "error_type", "attempts", "status_code",
-            "duration_ms", "method", "path", "consumer",
+            "duration_ms", "method", "path", "consumer", "source_id", "source_type",
+            "author_id", "parent_author_id", "author_depth", "relation", "pages",
+            "discovered", "created_subscriptions", "complete", "skipped_fresh",
+            "next_run_at", "daily_limit", "retry_in_seconds", "dead_reason",
+            "reason", "full", "archive_jobs", "related_authors", "returncode",
+            "service", "schema_version", "phase", "version_no", "source_ids",
         ):
             value = getattr(record, key, None)
             if value is not None:
                 payload[key] = value
+        if source_id_ctx.get() is not None and "source_id" not in payload:
+            payload["source_id"] = source_id_ctx.get()
         if record.exc_info:
             payload["exception"] = redact(self.formatException(record.exc_info))
-        return json.dumps(payload, ensure_ascii=False, default=str)
+        return redact(json.dumps(payload, ensure_ascii=False, default=str))
 
 def configure_logging(level: int | None = None) -> None:
     settings = get_settings()
