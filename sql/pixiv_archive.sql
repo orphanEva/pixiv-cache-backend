@@ -141,7 +141,7 @@ CREATE TABLE work_tag_relation (
 
 CREATE TABLE sync_sources (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '同步源本地主键',
-  type ENUM('author','bookmarks','novel_series','manga_series','followed_series','watchlist') NOT NULL COMMENT '同步源类型：作者、收藏、小说合集、漫画合集、追更清单或兼容旧小说追更',
+  type ENUM('author','bookmarks','novel_series','manga_series','followed_series','watchlist','followed_authors') NOT NULL COMMENT '同步源类型：作者、收藏、小说合集、漫画合集、追更清单或兼容旧小说追更',
   remote_user_id VARCHAR(32) NOT NULL COMMENT '远端用户或合集 ID；self 表示相应凭据的当前账号',
   restrict_mode ENUM('public','private') NOT NULL DEFAULT 'public' COMMENT '收藏可见范围：公开或私密',
   include_illust TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否同步插画/漫画/Ugoira',
