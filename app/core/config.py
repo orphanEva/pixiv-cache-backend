@@ -103,6 +103,12 @@ class Settings(BaseSettings):
     remote_recheck_batch_size: int = Field(default=10, ge=1, le=100)
     remote_recheck_reservation_seconds: int = Field(default=3600, ge=60)
     sync_resume_delay_seconds: int = Field(default=30, ge=1)
+    author_sync_ttl_seconds: int = Field(default=86400, ge=86400)
+    author_graph_enabled: bool = False
+    author_graph_max_depth: int = Field(default=2, ge=1, le=10)
+    author_graph_from_bookmarks: bool = True
+    author_graph_from_following: bool = True
+    author_graph_max_new_per_day: int = Field(default=100, ge=1, le=10000)
 
     account_migration_enabled: bool = True
     account_migration_batch_size: int = Field(default=10, ge=1, le=100)
