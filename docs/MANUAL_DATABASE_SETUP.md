@@ -13,7 +13,7 @@ mysql -h MYSQL_HOST -u root -p < sql/pixiv_archive.sql
 ```
 
 DDL 不包含 DROP TABLE，适合空库。非空库请先单独备份，不要直接运行此脚本覆盖。
-程序容器不建表或自动升级（禁止运行时 DDL），仅检查 `schema_version=9`。
+程序容器不建表或自动升级（禁止运行时 DDL）。现有 v9 库需备份、停止应用后依次执行 `sql/upgrades/v9_followed_authors.sql`、`sql/upgrades/v9_author_graph.sql`，版本号仍为 9。
 
 ## 2. 创建专用 DML 账号
 
@@ -38,6 +38,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON pixiv_archive.* TO 'pixiv'@'YOUR_API_HOS
 | `work_files` | 当前版本文件索引（作品/页码/类型唯一） |
 | `work_history_files` | 历史文件索引（版本/页码/类型唯一） |
 | `tags` / `work_tag_relation` | 标签与作品关联 |
+| `author_relations` | 作者关系发现历史及最近发现时间 |
 | `sync_sources` / `work_sources` | 作者/收藏/合集/追更清单同步来源、账号绑定、分页进度及归因 |
 | `account_migration_state` / `account_migration_runs` / `account_migration_items` | 当前账号协调、收藏迁移任务及逐项重试进度 |
 
@@ -56,7 +57,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON pixiv_archive.* TO 'pixiv'@'YOUR_API_HOS
 docker compose config --quiet
 docker compose up -d --build
 curl -sS http://127.0.0.1:18081/health/ready
-docker compose logs -f api worker
+docker compose logs -f api
 ```
 
 若提示 schema version 不匹配，必须人工确认数据库版本和数据状态，
