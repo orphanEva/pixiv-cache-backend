@@ -2,8 +2,9 @@
 import {ref,computed,onBeforeUnmount} from 'vue'
 import {api,query} from './api'
 import MediaAsset from './MediaAsset.vue'
+const props=defineProps({initialAuthor:String,initialType:String,initialSeries:String,initialSeriesType:String})
 const types=[['','全部'],['novel','小说'],['illust','插画'],['manga','漫画'],['ugoira','动图 / 视频']]
-const type=ref(''),grouping=ref('all'),q=ref(''),tag=ref(''),author=ref(''),searchText=ref(false)
+const type=ref(props.initialType||''),grouping=ref('all'),q=ref(''),tag=ref(''),author=ref(props.initialAuthor||''),searchText=ref(false)
 const page=ref(1),result=ref(null),busy=ref(false),error=ref(''),notice=ref('')
 const screen=ref('list'),series=ref(null),chapterData=ref(null),chapterPage=ref(1),work=ref(null),assetIndex=ref(0),readerTheme=ref('night'),font=ref(20),continuous=ref(true)
 let generation=0
@@ -27,9 +28,9 @@ function back(){return series.value?loadChapters():loadList()}
 async function turn(n){if(screen.value==='series'){chapterPage.value+=n;return loadChapters()}page.value+=n;return loadList()}
 async function nextChapter(direction){
   const i=currentChapter.value+direction
-  if(i>=0&&i<chapters.value.length){const c=chapters.value[i];if(c.accessible)await openWork(c);return}
+  if(i>=0&&i<chapters.value.length){const c=chapters.value[i];if(c.accessible)await openWork(c);else error.value='相邻章节尚不可阅读，请返回目录查看归档状态。';return}
   const p=chapterPage.value+direction
-  if(!series.value||p<1||p>chapterData.value.pagination.pages)return
+  if(!series.value||!chapterData.value||p<1||p>chapterData.value.pagination.pages){notice.value='已经到达合集边界';return}
   await loadChaptersAt(p,direction)
 }
 async function loadChaptersAt(p,direction){
@@ -46,7 +47,8 @@ function top(){window.scrollTo({top:0,behavior:'auto'})}
 function moveAsset(delta){assetIndex.value=Math.max(0,Math.min(imageFiles.value.length-1,assetIndex.value+delta))}
 function resetFilters(){q.value='';tag.value='';author.value='';grouping.value='all';searchText.value=false;search()}
 onBeforeUnmount(()=>{generation++})
-loadList()
+async function initialize(){if(!props.initialSeries)return loadList();await guarded(async n=>{const s=await api('/api/library/series/'+props.initialSeriesType+'/'+encodeURIComponent(props.initialSeries));if(n!==generation)return;series.value={...s,entity:'series'};await loadChapters()})}
+initialize()
 </script>
 <template>
 <div class="library-browser">
