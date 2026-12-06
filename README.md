@@ -32,3 +32,7 @@ Node 22, npm install, npm run dev, then http://127.0.0.1:5173. Set PIXIV_BACKEND
 ## Features
 
 Library search, works/authors/series, source controls, sync and archive queue center, media jobs, logs, and manual/automatic AI request staging. Queue history is limited by backend Redis TTL; sync lists are cursor-based, not complete global snapshots. Actual LLM/Drama3 execution and audio playback remain a future phase. No UI monitoring action changes the existing Pixiv rate limiter.
+
+## Unified library browser
+
+Update backend first (new GET /api/library/browse and /api/library/series/{type}/{id}/chapters). Native series are grouped before pagination; standalone works remain separate, no custom collections or progress tracking. Old management pages stay in the same navigation. Image and video requests use the existing authenticated /media/ endpoint through Nginx; no secrets in URLs. Cover previews lazily fetch existing local image files (up to 8 MiB; placeholders otherwise). Full images up to 32 MiB, existing Ugoira MP4/WebM previews up to 128 MiB fetched into memory, no streaming for large video or on-demand conversion yet. Novel text is rendered as plain text; no remote markup. AI actions are still staging only. No extra database migration or middleware. Existing app-level API key remains required.

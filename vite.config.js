@@ -7,7 +7,7 @@ export default defineConfig(({mode}) => {
     plugins: [vue()],
     server: {
       host: '127.0.0.1',
-      proxy: { '/api': { target: env.PIXIV_BACKEND_URL || 'http://127.0.0.1:18081' } }
+      proxy: Object.fromEntries(['/api','/media'].map(path => [path, {target: env.PIXIV_BACKEND_URL || 'http://127.0.0.1:18081'}]))
     }
   }
 })

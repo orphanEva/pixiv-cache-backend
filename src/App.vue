@@ -2,8 +2,9 @@
 import { ref, computed, onBeforeUnmount } from 'vue'
 import { api,query,setKey } from './api'
 import QueueCenter from './QueueCenter.vue'
-const nav={overview:'概览',works:'作品库',authors:'作者',series:'合集',sources:'同步源',relations:'作者关系',queues:'队列中心',jobs:'归档任务',media:'媒体任务',ai:'AI 处理',logs:'日志'}
-const password=ref(''),logged=ref(false),view=ref('overview'),error=ref(''),notice=ref(''),busy=ref(false)
+import LibraryBrowser from './LibraryBrowser.vue'
+const nav={library:'资料库',authors:'作者',series:'合集索引',overview:'系统概览',sources:'同步来源',relations:'作者关系',queues:'任务队列',works:'归档明细',jobs:'归档任务',media:'媒体任务',ai:'AI 处理',logs:'运行日志'}
+const password=ref(''),logged=ref(false),view=ref('library'),error=ref(''),notice=ref(''),busy=ref(false)
 const page=ref(1),q=ref(''),type=ref(''),status=ref(''),author=ref(''),series=ref(''),seriesType=ref(''),body=ref(false),component=ref('api'),level=ref('')
 const data=ref(null), selected=ref([]),annotation=ref('manual'),audio=ref('manual'),modal=ref(null),detailTitle=ref(''),detailBody=ref('')
 let generation=0,authGeneration=0
@@ -16,7 +17,7 @@ const baseParams=()=>({page:page.value,page_size:size,q:q.value})
 const bytes=n=>Number.isFinite(n)?(n/1073741824).toFixed(2)+' GiB':'—'
 const metrics=computed(()=>{const s=data.value?.stats??{},o=data.value?.ops??{};return [['作品',s.works_total],['小说',s.works_by_type?.novel??0],['作者',s.authors],['合集',s.series],['归档容量',bytes(s.archive_storage_bytes)],['剩余空间',bytes(o.storage?.free_bytes)],['MySQL',o.checks?.mysql?'正常':'异常'],['Redis',o.checks?.redis?'正常':'异常'],['Schema',o.schema?.actual]]})
 async function load(){
-  if(!logged.value||view.value==='queues')return
+  if(!logged.value||['queues','library'].includes(view.value))return
   const token=++generation,v=view.value
   busy.value=true;error.value='';selected.value=[]
   try {
@@ -35,7 +36,7 @@ async function load(){
 function go(v,filters={}){generation++;busy.value=false;view.value=v;page.value=1;q.value='';type.value=filters.type??'';status.value='';author.value=filters.author??'';series.value=filters.series??'';seriesType.value=filters.seriesType??'';body.value=false;data.value=null;selected.value=[];error.value='';notice.value='';load()}
 function search(){page.value=1;load()}
 function turn(n){page.value+=n;load()}
-async function login(){const token=++authGeneration;setKey(password.value);password.value='';error.value='';busy.value=true;try{await api('/api/library/stats');if(token===authGeneration){logged.value=true;go('overview')}}catch(e){if(token===authGeneration){setKey('');error.value=e.message;busy.value=false}}}
+async function login(){const token=++authGeneration;setKey(password.value);password.value='';error.value='';busy.value=true;try{await api('/api/library/stats');if(token===authGeneration){logged.value=true;go('library')}}catch(e){if(token===authGeneration){setKey('');error.value=e.message;busy.value=false}}}
 function logout(){authGeneration++;generation++;setKey('');logged.value=false;busy.value=false;data.value=null;selected.value=[];password.value='';error.value='';notice.value='';detailBody.value='';modal.value?.close()}
 onBeforeUnmount(logout)
 async function run(fn,message){const token=authGeneration;try{if(message&&!window.confirm(message))return;await fn(token)}catch(e){if(token===authGeneration)error.value=e.message}}
@@ -50,14 +51,15 @@ function saveModes(){return run(()=>mutate('/api/dashboard/ai/settings','PUT',{a
 const taskPath=j=>(view.value==='media'?'/api/media-jobs/':'/api/ops/jobs/')+encodeURIComponent(j.job_id)+(view.value==='media'?'/retry':'/replay')
 </script>
 <template>
-<header><div><strong>Amore Library</strong><small>私人归档 · 管理台</small></div><span id="connection">{{logged?'已连接':'未登录'}}</span><button v-if="logged" @click="logout">退出</button></header>
-<main>
+<header><div><strong>Amore Library</strong><small>私人多媒体资料库</small></div><span id="connection">{{logged?'已连接':'未登录'}}</span><button v-if="logged" @click="logout">退出</button></header>
+<main :class="{'app-shell':logged}">
 <section v-if="!logged" id="login" class="panel"><h1>连接私人资料库</h1><p>API Key 仅保存在当前页面内存，不写入浏览器存储。</p><form @submit.prevent="login"><label>API Key <input v-model="password" type="password" required minlength="32" autocomplete="off"></label><button :disabled="busy">登录</button></form><p class="muted">请通过可信内网或 HTTPS 使用。</p><p class="error" role="alert">{{error}}</p></section>
 <template v-else>
-<nav aria-label="管理页面"><button v-for="(label,k) in nav" :key="k" :class="{active:view===k}" @click="go(k)">{{label}}</button></nav>
+<nav class="app-nav" aria-label="资料库导航"><button v-for="(label,k) in nav" :key="k" :class="{active:view===k}" @click="go(k)">{{label}}</button></nav>
 <p v-if="error" class="error" role="alert">{{error}} <button @click="load">重试</button></p><p v-if="notice" class="ok">{{notice}}</p>
-<section class="panel">
-<QueueCenter v-if="view==='queues'" :detail="detail"/>
+<section class="panel app-content">
+<LibraryBrowser v-if="view==='library'"/>
+<QueueCenter v-else-if="view==='queues'" :detail="detail"/>
 <template v-else>
 <h2>{{nav[view]}}</h2>
 <div v-if="['works','authors','series'].includes(view)" class="toolbar"><form @submit.prevent="search"><input type="search" v-model.trim="q" placeholder="搜索"><button>搜索</button></form><select v-if="view!=='authors'" v-model="type" @change="search"><option value="">全部类型</option><option v-for="t in typeOptions" :key="t">{{t}}</option></select><label v-if="view==='works'"><input type="checkbox" v-model="body" @change="search">正文搜索</label><button v-if="author||series" @click="go('works')">清除作者/合集筛选</button></div>

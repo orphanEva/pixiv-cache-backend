@@ -22,7 +22,7 @@ server {
     location = /dashboard { return 302 /; }
     location = /dashboard/ { return 302 /; }
 
-    location /api/ {
+    location ~ ^/(api|media)/ {
         proxy_pass ${PIXIV_BACKEND_URL};
         proxy_http_version 1.1;
         proxy_set_header Host $proxy_host;
