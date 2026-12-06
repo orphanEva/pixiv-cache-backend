@@ -1,8 +1,8 @@
 # Amore Library — 阶段一管理台
 
 本阶段不引入新的 Docker 容器、MQ、MySQL 表或 AI 推理执行器。
-使用原有 FastAPI 静态资源和 Redis，支持现有 schema v9。
-本分支基于 fix/bookmark-series-auto-expand，未合并到生产分支。
+前端采用 Vue 3 / Vite，构建后的静态资源仍由 FastAPI 同源提供，支持现有 schema v9。
+本分支继承原 feat/library-dashboard-phase1 的完整历史，未合并到生产分支。
 
 ## 部署
 
@@ -12,11 +12,11 @@
 
     git fetch origin
     git status -sb
-    git switch --track origin/feat/library-dashboard-phase1
+    git switch --track origin/pixiv-cache-web
     docker compose config --quiet
     docker compose up -d --build --no-deps api
 
-如果已有同名本地分支，使用 git switch feat/library-dashboard-phase1 后 git pull --ff-only。
+如果已有同名本地分支，使用 git switch pixiv-cache-web 后 git pull --ff-only。
 Host 网络使用 http://服务器地址:8000/dashboard；普通 Bridge 部署按实际发布端口访问。
 旧容器的请求限流配置保持不变。
 
@@ -63,3 +63,22 @@ Redis 数据持久性取决于外部 Redis 配置，建议开启持久化并备�
 3. 选择本地小说，登记打标与音频；重复登记应返回 duplicate，取消后可重新登记。
 4. 确认默认 manual；切换并保存 automatic 后重新打开页面应保留配置，但无推理调用。
 5. 确认原归档、同步、媒体、完整性 Worker 持续运行；原有 Pixiv 限流配置不变。
+
+
+## Vue 3 构建与队列中心
+
+Dockerfile 使用 Node 22 多阶段构建，无额外运行容器。生产仍访问 /dashboard。
+本地直接运行 Python 时，先在仓库根目录执行：
+
+    npm --prefix frontend install
+    npm --prefix frontend run build
+
+开发模式：启动后端 8000 端口，再执行 npm --prefix frontend run dev（Vite 默认 5173，同源代理 /api）。
+源码位于 frontend/src，生成的 app/web/app.js 不应手工编辑。当前尚无提交的 npm lockfile，依赖解析需在 CI 验证后锁定。
+
+队列中心将同步源扫描和作品归档分开。GET /api/dashboard/queues/sync 按 Redis SCAN 游标分批读取现存任务哈希（含升级前尚未过期的记录），状态筛选支持 queued/running/succeeded/failed。
+这是非快照、非全局排序、非精确总数的查询；每次最多五次 SCAN，某一批为空可继续翻页；首页每 10 秒刷新，可关闭。
+GET /api/dashboard/queues/archive 复用归档状态索引和分页，按作品命名空间从 MySQL 批量关联标题、作者、来源。
+尚未归档且无本地元数据的作品显示 Pixiv ID 和已知来源，绝不额外请求 Pixiv。
+同步任务 succeeded 只表示本次扫描任务结束，complete=false 表示尚有续扫；归档 succeeded 才表示该归档任务成功。
+成功/失败任务的查询范围受现有 Redis TTL 限制（默认 7 天）；永久归档结果使用作品库。队列中心不会暂停、取消或消费原任务，不修改限流、调度、重试、DDL 或 AI 执行器。

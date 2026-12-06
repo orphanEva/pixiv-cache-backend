@@ -183,3 +183,120 @@ async def logs(component: Component = "api", limit: int = Query(50, ge=1, le=100
     root = Path(os.getenv("PIXIV_LOG_DIR") or "/var/log/pixiv")
     items = await asyncio.to_thread(read_log_tail, root / (component + ".jsonl"), limit, level)
     return {"items": items, "filtered": True, "max_bytes": 262144}
+
+
+# Queue monitoring reads local state only. Never contacts Pixiv or consumes a job.
+from app.core.config import get_settings
+from app.models.work import SyncSource, SyncSourceType
+from app.services.archive_jobs import ArchiveJobQueue
+from app.services.sync_jobs import SyncJobQueue
+from sqlalchemy import func, tuple_
+
+QueueState = Literal["queued", "running", "finalizing", "retry_wait", "succeeded", "failed", "dead"]
+SyncState = Literal["queued", "running", "succeeded", "failed"]
+_RESULT_FIELDS = ("complete", "pages", "discovered", "archive_jobs", "skipped_fresh",
+                  "discovered_authors", "created_subscriptions", "discovered_series", "skipped")
+
+
+def _queue_summary(job: dict) -> dict:
+    fields = ("job_id", "status", "kind", "pixiv_id", "source_id", "source_ids",
+              "attempts", "created_at", "started_at", "finished_at", "retry_at", "error_type")
+    out = {k: job[k] for k in fields if k in job}
+    # IDs remain exact in JavaScript; no raw exception, result or remote cursor.
+    if "pixiv_id" in out:
+        out["pixiv_id"] = str(out["pixiv_id"])
+    result = job.get("result")
+    if isinstance(result, dict):
+        out["result"] = {k: result[k] for k in _RESULT_FIELDS
+                         if k in result and isinstance(result[k], (bool, int))}
+    return out
+
+
+async def _sync_job_page(redis, prefix: str, cursor: int, status: str | None):
+    """Bounded cursor scan over retained sync hashes, including pre-upgrade jobs.
+    SCAN is not a stable snapshot; callers may restart to see new jobs.
+    """
+    rows = {}
+    for _ in range(5):
+        cursor, keys = await redis.scan(cursor=cursor, match=prefix + "*", count=100)
+        keys = [k for k in keys if re.fullmatch(r"[0-9a-f]{32}", k[len(prefix):])]
+        if keys:
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.hgetall(key)
+                values = await pipe.execute()
+            for raw in values:
+                if not raw or not raw.get("job_id") or not raw.get("source_id"):
+                    continue
+                job = SyncJobQueue._decode(raw)
+                if status is None or job.get("status") == status:
+                    rows[job["job_id"]] = _queue_summary(job)
+        if not cursor or len(rows) >= 30:
+            break
+    return sorted(rows.values(), key=lambda j: j.get("created_at", ""), reverse=True), cursor
+
+
+async def _source_metadata(session: AsyncSession, ids: set[int]) -> dict:
+    if not ids:
+        return {}
+    sources = (await session.execute(select(SyncSource).where(SyncSource.id.in_(ids)))).scalars().all()
+    author_ids = {s.remote_user_id if s.remote_user_id != "self" else s.account_id
+                  for s in sources if s.source_type == SyncSourceType.AUTHOR}
+    author_ids.discard(None)
+    names = {}
+    if author_ids:
+        names = dict((await session.execute(
+            select(PixivWork.author_id, func.max(PixivWork.author_name))
+            .where(PixivWork.author_id.in_(author_ids)).group_by(PixivWork.author_id)
+        )).all())
+    result = {}
+    for s in sources:
+        aid = (s.remote_user_id if s.remote_user_id != "self" else s.account_id) if s.source_type == SyncSourceType.AUTHOR else None
+        result[s.id] = {"id": s.id, "type": s.source_type.value, "remote_user_id": s.remote_user_id,
+                        "author_id": aid, "author_name": names.get(aid), "enabled": s.enabled,
+                        "last_success_at": s.last_success_at, "next_run_at": s.next_run_at,
+                        "continuation_pending": bool(s.scan_state_json)}
+    return result
+
+
+@router.get("/api/dashboard/queues/sync")
+async def dashboard_sync_queue(status: SyncState | None = None,
+                               cursor: str = Query("0", pattern=r"^[0-9]{1,20}$"),
+                               session: AsyncSession = Depends(get_session)):
+    if int(cursor) >= 2**64:
+        raise HTTPException(422, "Invalid Redis cursor")
+    settings = get_settings()
+    items, next_cursor = await _sync_job_page(get_redis(), settings.sync_job_status_prefix, int(cursor), status)
+    sources = await _source_metadata(session, {j["source_id"] for j in items})
+    for job in items:
+        job["source"] = sources.get(job["source_id"])
+    return {"items": items, "next_cursor": str(next_cursor) if next_cursor else None,
+            "retention_seconds": settings.sync_job_status_ttl_seconds,
+            "snapshot": False}
+
+
+@router.get("/api/dashboard/queues/archive")
+async def dashboard_archive_queue(status: QueueState | None = None,
+                                  page: int = Query(1, ge=1, le=1000000),
+                                  page_size: int = Query(30, ge=1, le=100),
+                                  session: AsyncSession = Depends(get_session)):
+    settings = get_settings()
+    data = await ArchiveJobQueue(get_redis()).list_jobs(status=status, page=page, page_size=page_size)
+    items = [_queue_summary(j) for j in data["items"]]
+    identities = {(j["kind"], j["pixiv_id"]) for j in items}
+    works = {}
+    if identities:
+        rows = (await session.execute(
+            select(PixivWork.work_kind, PixivWork.id, PixivWork.title, PixivWork.author_id, PixivWork.author_name)
+            .where(tuple_(PixivWork.work_kind, PixivWork.id).in_(identities))
+        )).all()
+        works = {(r.work_kind, r.id): r for r in rows}
+    sources = await _source_metadata(session, {sid for j in items for sid in j.get("source_ids", [])})
+    for job in items:
+        work = works.get((job["kind"], job["pixiv_id"]))
+        job["title"] = work.title if work else None
+        job["author_id"] = work.author_id if work else None
+        job["author_name"] = work.author_name if work else None
+        job["sources"] = [sources[sid] for sid in job.get("source_ids", []) if sid in sources]
+    return {"items": items, "pagination": data["pagination"],
+            "retention_seconds": settings.archive_job_status_ttl_seconds}
