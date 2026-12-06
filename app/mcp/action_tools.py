@@ -222,6 +222,24 @@ def register_action_tools(server: MCPServer, backend: BackendClient, *, read_onl
             "interval_seconds": interval_seconds, "run_now": run_now,
         })
 
+    @tool(_READ)
+    async def list_author_relations(
+        source_author_id: PositiveId | None = None,
+        target_author_id: PositiveId | None = None,
+        relation: Literal["bookmark", "follow_public", "follow_private"] | None = None,
+        page: Page = 1,
+        page_size: PageSize = 50,
+    ) -> dict[str, Any]:
+        """Read locally observed author edges; no upstream requests."""
+        params = {"page": page, "page_size": page_size}
+        if source_author_id is not None:
+            params["source_author_id"] = str(source_author_id)
+        if target_author_id is not None:
+            params["target_author_id"] = str(target_author_id)
+        if relation is not None:
+            params["relation"] = relation
+        return await backend.request("GET", "/api/sync/author-relations", params=params)
+
     @tool(_CONFIG_WRITE)
     async def upsert_followed_authors_source(
         restrict: Literal["public", "private"] = "public",
