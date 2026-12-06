@@ -12,5 +12,3 @@ __pycache__
 *.pyc
 *.log
 
-frontend/node_modules
-frontend/.vite

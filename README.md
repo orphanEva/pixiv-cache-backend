@@ -720,3 +720,7 @@ bookmarks are created. To discover authors from historical own bookmarks
 after enabling the graph, request one full scan for that bookmark source.
 Disabling graph expansion does not disable previously created subscriptions
 or delete stored works.
+
+## Independent Web dashboard
+
+The `pixiv-cache-web` branch contains a standalone Vue/Nginx frontend; this backend image has no Node.js build. See [dashboard API and deployment](docs/DASHBOARD.md). The dashboard uses the existing API and workers; do not start a second backend on the same production queues. The default backend host port is 18081, bound to loopback. All dashboard APIs require the existing X-API-Key.

@@ -14,7 +14,6 @@ import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,35 +24,11 @@ from app.db.session import get_session
 from app.models.work import PixivWork
 
 router = APIRouter(tags=["dashboard"])
-STATIC = Path(__file__).resolve().parents[1] / "web"
-PUBLIC_ASSETS = frozenset({"/dashboard", "/dashboard/", "/dashboard/app.js", "/dashboard/style.css"})
-HEADERS = {
-    "Cache-Control": "no-store",
-    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-}
 MODE_KEY = "pixiv:dashboard:ai:modes"
 REQUEST_KEY = "pixiv:dashboard:ai:requests"
 MAX_REQUESTS = 2000
 Mode = Literal["manual", "automatic"]
 Action = Literal["annotate", "audio"]
-
-
-@router.get("/dashboard", include_in_schema=False)
-@router.get("/dashboard/", include_in_schema=False)
-def dashboard():
-    return FileResponse(STATIC / "index.html", media_type="text/html", headers=HEADERS)
-
-
-@router.get("/dashboard/app.js", include_in_schema=False)
-def dashboard_js():
-    return FileResponse(STATIC / "app.js", media_type="text/javascript", headers=HEADERS)
-
-
-@router.get("/dashboard/style.css", include_in_schema=False)
-def dashboard_css():
-    return FileResponse(STATIC / "style.css", media_type="text/css", headers=HEADERS)
 
 
 class ModeUpdate(BaseModel):

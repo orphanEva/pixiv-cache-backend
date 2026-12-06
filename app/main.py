@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.api.admin import router as admin_router
-from app.api.dashboard import PUBLIC_ASSETS, router as dashboard_router
+from app.api.dashboard import router as dashboard_router
 from app.api.account_migrations import router as account_migrations_router
 from app.api.media import router as media_router
 from app.api.media_jobs import router as media_jobs_router
@@ -59,9 +59,7 @@ async def request_context(request: Request, call_next):
     started = time.monotonic()
     code = 500
     try:
-        if request.url.path not in ("/health/live", "/health/ready") and not (
-            request.method == "GET" and request.url.path in PUBLIC_ASSETS
-        ):
+        if request.url.path not in ("/health/live", "/health/ready"):
             if len(settings.api_key) < 32:
                 code = 503
                 return JSONResponse({"detail": "API_KEY is not configured"}, status_code=503, headers={"x-request-id": request_id})

@@ -2,7 +2,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.api.dashboard import _queue_summary, _sync_job_page, PUBLIC_ASSETS
+from app.api.dashboard import _queue_summary, _sync_job_page
 
 
 def test_queue_summary_omits_raw_error_and_cursors():
@@ -10,8 +10,6 @@ def test_queue_summary_omits_raw_error_and_cursors():
            "error": "secret", "result": {"complete": False, "pages": 3, "next_params": {"token": "secret"}}}
     assert _queue_summary(job) == {"job_id": "abc", "pixiv_id": "9007199254740993",
                                   "status": "succeeded", "result": {"complete": False, "pages": 3}}
-    assert "/api/dashboard/queues/sync" not in PUBLIC_ASSETS
-    assert "/api/dashboard/queues/archive" not in PUBLIC_ASSETS
 
 
 @pytest.mark.asyncio
