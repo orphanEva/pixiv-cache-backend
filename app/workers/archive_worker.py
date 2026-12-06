@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import os
 import signal
 import socket
@@ -10,7 +11,7 @@ from sqlalchemy import update
 
 from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, job_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
 from app.core.errors import PixivUnavailableError, is_retryable_archive_error
 from app.core.redis_client import close_redis, get_redis
@@ -81,6 +82,8 @@ class ArchiveWorker:
             await self.queue.ack(stream_id)
             return
 
+        job_token = job_id_ctx.set(job_id)
+        started = time.monotonic()
         logger.info(
             "archive_job_started",
             extra={
@@ -123,7 +126,9 @@ class ArchiveWorker:
                 result.model_dump(mode="json"),
             )
             await self._update_series_member(job, "archived")
-            logger.info("archive_job_succeeded", extra={"job_id": job_id})
+            logger.info("archive_job_succeeded", extra={"job_id": job_id, "pixiv_id": job["pixiv_id"],
+                        "kind": job["kind"], "source_ids": (latest_job or job).get("source_ids") or [],
+                        "duration_ms": round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
         except Exception as exc:
             retryable = is_retryable_archive_error(exc)
@@ -144,6 +149,7 @@ class ArchiveWorker:
                         "attempts": attempts,
                         "retry_in_seconds": delay,
                         "error_type": exc.__class__.__name__,
+                        "duration_ms": round((time.monotonic()-started)*1000, 2),
                     },
                 )
             else:
@@ -170,6 +176,8 @@ class ArchiveWorker:
                 pass
             except Exception:
                 logger.exception("archive_job_lease_failed", extra={"job_id": job_id})
+            finally:
+                job_id_ctx.reset(job_token)
         if acknowledge:
             await self.queue.ack(stream_id)
 
