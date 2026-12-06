@@ -36,3 +36,22 @@ async def ensure_schema_version(engine: AsyncEngine) -> int:
             "before starting this application version."
         )
     return actual
+
+
+async def ensure_author_graph_schema(engine: AsyncEngine) -> None:
+    """Fail fast on an old v9 layout rather than letting sync jobs fail later."""
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT author_graph_depth FROM sync_sources LIMIT 0"))
+            await conn.execute(text("SELECT source_author_id, target_author_id, relation, last_seen_at FROM author_relations LIMIT 0"))
+            if engine.dialect.name == "mysql":
+                result = await conn.execute(text(
+                    "SELECT COLUMN_TYPE FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='sync_sources' AND COLUMN_NAME='type'"))
+                if "followed_authors" not in str(result.scalar_one_or_none()):
+                    raise SchemaVersionError("followed_authors enum is missing")
+    except Exception as exc:
+        raise SchemaVersionError(
+            "Existing v9 database requires sql/upgrades/v9_followed_authors.sql "
+            "and sql/upgrades/v9_author_graph.sql before starting the unified service."
+        ) from exc
