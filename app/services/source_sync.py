@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.base import PixivClient
 from app.core.errors import PixivAuthError, PixivNotFoundError, PixivRemoteError, PixivUnavailableError
+from app.core.logging import redact
 from app.models.work import (
     AccountMigrationState, AuthorRelation, PixivWork, SyncRestrict, SyncSource, SyncSourceType,
     WorkSource, WorkStatus, WorkType, work_identity,
@@ -47,6 +48,10 @@ class SourceSyncService:
         source.last_error = None
         await self.session.commit()
         try:
+            logger.info("sync_source_started", extra={
+                "source_id": source_id, "source_type": source.source_type.value,
+                "author_id": getattr(source, "remote_user_id", None) if source.source_type == SyncSourceType.AUTHOR else None,
+                "full": full})
             self_account_id = await self._bind_self_account(source)
             if source.source_type in {SyncSourceType.NOVEL_SERIES, SyncSourceType.MANGA_SERIES}:
                 return await self._run_series_source(source, full=full)
@@ -184,7 +189,7 @@ class SourceSyncService:
             source = await self.session.get(SyncSource, source_id)
             if source is not None:
                 source.last_run_at = now_utc()
-                source.last_error = str(exc)[:1000]
+                source.last_error = redact(str(exc))[:1000]
                 source.next_run_at = now_utc() + timedelta(seconds=min(
                     max(300, int(source.interval_seconds)), self.settings.sync_failure_retry_seconds))
                 await self.session.commit()
