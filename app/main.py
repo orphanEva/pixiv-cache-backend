@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.api.admin import router as admin_router
+from app.api.browse import router as browse_router
 from app.api.dashboard import router as dashboard_router
 from app.api.account_migrations import router as account_migrations_router
 from app.api.media import router as media_router
@@ -94,3 +95,5 @@ app.include_router(library_router)
 app.include_router(ops_router)
 
 app.include_router(dashboard_router)
+
+app.include_router(browse_router)
