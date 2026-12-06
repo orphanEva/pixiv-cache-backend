@@ -694,7 +694,10 @@ class SourceSyncService:
                 if source_id is not None:
                     fresh_ids[work.work_kind].append(work.id)
                 continue
-            await self.archive_queue.enqueue(kind, item.pixiv_id, force_refresh=True, source_id=source_id)
+            display = {field: str(value) for field in ("title", "author_name", "author_id")
+                       if (value := getattr(item, field, None))}
+            await self.archive_queue.enqueue(kind, item.pixiv_id, force_refresh=True, source_id=source_id,
+                                             **({"display_metadata": display} if display else {}))
             queued += 1
         for namespace, ids in fresh_ids.items():
             if ids:

@@ -200,7 +200,8 @@ _RESULT_FIELDS = ("complete", "pages", "discovered", "archive_jobs", "skipped_fr
 
 def _queue_summary(job: dict) -> dict:
     fields = ("job_id", "status", "kind", "pixiv_id", "source_id", "source_ids",
-              "attempts", "created_at", "started_at", "finished_at", "retry_at", "error_type")
+              "attempts", "created_at", "started_at", "finished_at", "retry_at", "error_type",
+              "display_title", "display_author_id", "display_author_name")
     out = {k: job[k] for k in fields if k in job}
     # IDs remain exact in JavaScript; no raw exception, result or remote cursor.
     if "pixiv_id" in out:
@@ -294,9 +295,11 @@ async def dashboard_archive_queue(status: QueueState | None = None,
     sources = await _source_metadata(session, {sid for j in items for sid in j.get("source_ids", [])})
     for job in items:
         work = works.get((job["kind"], job["pixiv_id"]))
-        job["title"] = work.title if work else None
-        job["author_id"] = work.author_id if work else None
-        job["author_name"] = work.author_name if work else None
+        job["title"] = (work.title if work else None) or job.pop("display_title", None)
+        job["author_id"] = (work.author_id if work else None) or job.pop("display_author_id", None)
+        job["author_name"] = (work.author_name if work else None) or job.pop("display_author_name", None)
+        for field in ("display_title", "display_author_id", "display_author_name"):
+            job.pop(field, None)
         job["sources"] = [sources[sid] for sid in job.get("source_ids", []) if sid in sources]
     return {"items": items, "pagination": data["pagination"],
             "retention_seconds": settings.archive_job_status_ttl_seconds}

@@ -79,6 +79,6 @@ Dockerfile 使用 Node 22 多阶段构建，无额外运行容器。生产仍访
 队列中心将同步源扫描和作品归档分开。GET /api/dashboard/queues/sync 按 Redis SCAN 游标分批读取现存任务哈希（含升级前尚未过期的记录），状态筛选支持 queued/running/succeeded/failed。
 这是非快照、非全局排序、非精确总数的查询；每次最多五次 SCAN，某一批为空可继续翻页；首页每 10 秒刷新，可关闭。
 GET /api/dashboard/queues/archive 复用归档状态索引和分页，按作品命名空间从 MySQL 批量关联标题、作者、来源。
-尚未归档且无本地元数据的作品显示 Pixiv ID 和已知来源，绝不额外请求 Pixiv。
+新发现的作品沿用已有响应里的标题、作者作为可选任务显示字段；本地数据库优先。旧任务或上游未返回元数据时显示 Pixiv ID 和已知来源，绝不额外请求 Pixiv。
 同步任务 succeeded 只表示本次扫描任务结束，complete=false 表示尚有续扫；归档 succeeded 才表示该归档任务成功。
 成功/失败任务的查询范围受现有 Redis TTL 限制（默认 7 天）；永久归档结果使用作品库。队列中心不会暂停、取消或消费原任务，不修改限流、调度、重试、DDL 或 AI 执行器。

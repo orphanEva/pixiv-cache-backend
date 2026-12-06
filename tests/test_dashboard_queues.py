@@ -33,3 +33,20 @@ async def test_sync_page_filters_and_preserves_scan_cursor():
     assert cursor == 0
     assert {j["job_id"] for j in items} == {"a"*32, "b"*32}
     assert all(j["source_id"] == 2 for j in items)
+
+
+@pytest.mark.asyncio
+async def test_archive_display_metadata_survives_deduplication():
+    import fakeredis.aioredis
+    from app.models.work import WorkType
+    from app.services.archive_jobs import ArchiveJobQueue
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    try:
+        queue = ArchiveJobQueue(redis)
+        first = await queue.enqueue(WorkType.NOVEL, 123)
+        second = await queue.enqueue(WorkType.NOVEL, 123, display_metadata={"title": "小说", "author_name": "作者"})
+        assert first["job_id"] == second["job_id"]
+        assert second["display_title"] == "小说"
+        assert second["display_author_name"] == "作者"
+    finally:
+        await redis.aclose()

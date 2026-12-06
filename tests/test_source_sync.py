@@ -19,6 +19,7 @@ class FakeArchiveQueue:
         force_refresh=True,
         source_id=None,
         source_ids=None,
+        display_metadata=None,
     ):
         self.jobs.append((kind, pixiv_id, force_refresh, source_id))
         return {"job_id": str(pixiv_id)}

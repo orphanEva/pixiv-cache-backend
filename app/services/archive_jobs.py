@@ -176,6 +176,7 @@ return 0
         bookmark_if_missing: bool = False,
         source_id: int | None = None,
         source_ids: Iterable[int] | None = None,
+        display_metadata: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """创建归档任务；同一作品已有活动任务时合并来源并返回原任务。"""
         normalized = normalize_job_kind(kind)
@@ -203,9 +204,15 @@ return 0
             "dead_reason": "",
             "result": "",
         }
+        # Optional display-only metadata; not part of identity, scheduling or rate limits.
+        for field, limit in (("title", 255), ("author_name", 128), ("author_id", 32)):
+            value = (display_metadata or {}).get(field)
+            if value:
+                mapping["display_" + field] = str(value)[:limit]
         # Publish dedupe ownership, job fields and Stream entry atomically.
         script = """
 local sources = cjson.decode(ARGV[6])
+local fields = cjson.decode(ARGV[2])
 local existing = redis.call('GET', KEYS[1])
 if existing then
   local key = ARGV[3] .. existing
@@ -216,6 +223,9 @@ if existing then
     (status == 'running' and not upgrading_bookmark and not upgrading_refresh)
   if can_merge then
     for _, source in ipairs(sources) do redis.call('SADD', key .. ':sources', tostring(source)) end
+    for _, field in ipairs({'display_title', 'display_author_name', 'display_author_id'}) do
+      if fields[field] then redis.call('HSETNX', key, field, fields[field]) end
+    end
     if ARGV[7] == '1' then redis.call('HSET', key, 'force_refresh', '1') end
     if ARGV[8] == '1' then redis.call('HSET', key, 'bookmark_if_missing', '1') end
     redis.call('EXPIRE', key, ARGV[4])
@@ -224,7 +234,6 @@ if existing then
     return {existing, 1}
   end
 end
-local fields = cjson.decode(ARGV[2])
 for name, value in pairs(fields) do redis.call('HSET', KEYS[2], name, value) end
 redis.call('EXPIRE', KEYS[2], ARGV[4])
 for _, source in ipairs(sources) do redis.call('SADD', KEYS[3], tostring(source)) end
@@ -314,6 +323,7 @@ return {ARGV[1], 0}
             force_refresh=bool(previous["force_refresh"]),
             bookmark_if_missing=bool(previous.get("bookmark_if_missing")),
             source_ids=previous.get("source_ids") or [],
+            display_metadata={field: previous.get("display_" + field, "") for field in ("title", "author_id", "author_name")},
         )
 
     async def retry(self, job_id: str) -> dict[str, Any] | None:

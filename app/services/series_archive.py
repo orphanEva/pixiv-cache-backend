@@ -136,6 +136,9 @@ class SeriesArchiveService:
                     force_refresh=force_refresh,
                     bookmark_if_missing=bookmark_if_missing,
                     source_ids=sources,
+                    display_metadata={"title": str(item.get("title") or ""),
+                                      "author_id": str(discovery.get("author_id") or ""),
+                                      "author_name": str(discovery.get("author_name") or "")},
                 )
                 dedup += int(bool(result.get("deduplicated")))
                 count += 1

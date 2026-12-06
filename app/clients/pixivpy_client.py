@@ -576,7 +576,7 @@ class PixivPyClient(PixivClient):
                     info = item.get("series") or {}
                     works.append({"id": wid, "kind": "novel", "order": (
                         info.get("order") if isinstance(info, dict) else None
-                    ) or len(works) + 1})
+                    ) or len(works) + 1, **({"title": str(item["title"])[:255]} if item.get("title") else {})})
                     if len(works) > settings.series_max_works:
                         raise ValueError("Novel series exceeds SERIES_MAX_WORKS")
             next_url = data.get("next_url")
@@ -634,7 +634,8 @@ class PixivPyClient(PixivClient):
                     continue
                 seen.add(wid)
                 new_count += 1
-                works.append({"id": wid, "kind": "manga", "order": len(works) + 1})
+                works.append({"id": wid, "kind": "manga", "order": len(works) + 1,
+                              **({"title": str(item["title"])[:255]} if item.get("title") else {})})
                 if len(works) > settings.series_max_works:
                     raise ValueError("Manga series exceeds SERIES_MAX_WORKS")
             page = body.get("page") or {}
@@ -777,6 +778,8 @@ class PixivPyClient(PixivClient):
             items.append(
                 DiscoveredWork(
                     author_id=author_id,
+                    title=str(raw.get("title") or "")[:255] or None,
+                    author_name=(str(user.get("name") or "")[:128] or None) if isinstance(user, dict) else None,
                     pixiv_id=int(raw["id"]),
                     work_type=work_type,
                     series_id=series_id if series_type else None,
