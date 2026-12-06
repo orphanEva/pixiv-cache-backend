@@ -84,6 +84,7 @@ class HistoryResponse(BaseModel):
 class DiscoveredWork(BaseModel):
     pixiv_id: int
     work_type: WorkType
+    author_id: int | None = None
     series_id: str | None = None
     series_type: Literal["novel", "manga"] | None = None
 
