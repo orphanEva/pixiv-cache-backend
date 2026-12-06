@@ -70,12 +70,13 @@ async def request_context(request: Request, call_next):
         response.headers["x-request-id"] = request_id
         return response
     finally:
-        logger.info("http_request", extra={
-            "method": request.method,
-            "path": request.url.path,
-            "status_code": code,
-            "duration_ms": round((time.monotonic() - started) * 1000, 2),
-        })
+        if code >= 400 or request.url.path not in ("/health/live", "/health/ready"):
+            logger.info("http_request", extra={
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": code,
+                "duration_ms": round((time.monotonic() - started) * 1000, 2),
+            })
         request_id_ctx.reset(token)
 
 
