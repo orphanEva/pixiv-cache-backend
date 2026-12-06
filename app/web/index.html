@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amore Library · 管理台</title><link rel="stylesheet" href="/dashboard/style.css">
+<script defer src="/dashboard/app.js"></script>
+</head>
+<body>
+<header><div><strong>Amore Library</strong><small>私人归档 · 管理台</small></div><span id="connection">未登录</span><button id="logout" hidden>退出</button></header>
+<main>
+<section id="login" class="panel">
+<h1>连接私人资料库</h1><p>请输入服务端配置的 API Key。仅保存在当前页面内存，不写入浏览器存储。</p>
+<form id="login-form"><label>API Key <input id="key" type="password" required minlength="32" autocomplete="off"></label><button>登录</button></form>
+<p class="muted">请通过可信内网或 HTTPS 使用，不要将管理台直接暴露在公网。</p>
+</section>
+<section id="workspace" hidden>
+<nav id="nav" aria-label="管理页面">
+<button data-page="overview">概览</button><button data-page="works">作品库</button><button data-page="authors">作者</button><button data-page="series">合集</button><button data-page="sources">同步源</button><button data-page="relations">作者关系</button><button data-page="jobs">归档任务</button><button data-page="media">媒体任务</button><button data-page="ai">AI 处理</button><button data-page="logs">日志</button>
+</nav>
+<div id="notice" role="status" aria-live="polite"></div>
+<section class="panel" id="content"></section>
+</section>
+<div id="login-error" role="alert"></div>
+</main>
+<dialog id="detail"><button id="close-detail">关闭</button><h2 id="detail-title"></h2><div id="detail-body"></div></dialog>
+</body></html>
