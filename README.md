@@ -97,6 +97,7 @@ All non-health routes require an `X-API-Key` header.
 - `POST /api/sync/sources/bookmarks/{user_id}` (defaults to `expand_series=true`; set `false` for individual bookmarks only)
 - `PATCH /api/sync/sources/{source_id}` with `{"expand_series": true}` enables expansion for an existing bookmark source, resets its scan frontier, and schedules a full scan if enabled. Existing series subscriptions then discover new chapters independently. A full scan can recheck previously archived works; no archive deletion is required.
 - `POST /api/sync/sources/watchlist/novel` (legacy novel-only watchlist)
+- `POST /api/sync/sources/followed-authors` (own followed authors, creates persistent author subscriptions)
 - `POST /api/sync/sources/followed-series` (novel/manga watched series)
 - `GET /api/sync/sources`
 - `POST /api/sync/sources/{id}/run`
@@ -610,6 +611,30 @@ curl -X POST -H "X-API-Key: $API_KEY" \
 - 此旧接口不创建独立合集订阅；取消远端追更后，下一次完整清单扫描不再处理该合集，本地归档文件不会删除。
 - **当前版本要求 schema v9，并保留 `type='watchlist'` 的旧记录。** v6/v7/v8 按当前脚本升级，旧 v9 执行兼容补丁；不要在有数据的库执行全量初始化 SQL。
 - 接口为未公开的 Pixiv Web AJAX，真实账号的结构仍需现场验证；如 Cookie 失效或响应结构变化，任务明确失败，不会假称全集完成。
-- 此兼容接口只支持 **小说**。新的 `POST /api/sync/sources/followed-series` 同时支持小说和漫画追更；自动扫描所有关注作者未接入。
+- 此兼容接口只支持 **小说**。新的 `POST /api/sync/sources/followed-series` 同时支持小说和漫画追更；关注作者可通过 `POST /api/sync/sources/followed-authors` 同步。
 
 新 `followed-series` 来源会建立持久化的本地合集子订阅。取消远端追更后，如需停止这些独立子订阅，须通过同步源接口显式停用；这与旧小说追更接口的行为不同。
+
+
+### Followed authors and author cooldown
+
+Existing schema v9 databases must first apply the targeted
+`sql/upgrades/v9_followed_authors.sql` patch after backing up and stopping
+all API/worker processes. Do not rerun the new-install schema.
+
+`POST /api/sync/sources/followed-authors?restrict=public` discovers the
+authenticated App account's public follows; create a separate source with
+`restrict=private` for private follows. Both default to including novels and
+visual works. Each newly discovered author becomes a persistent author source
+with a minimum 24-hour interval; discovery uses the existing page budget and
+durable checkpoint. Existing author sources are reused without changing their
+categories, enabled state or interval. Automatic author scans skip when the
+last successful complete scan was less than 24 hours ago. Unfinished scans
+resume and explicit full scans bypass the cooldown. This records successful
+discovery/queueing, not completion of all archive jobs.
+
+Unfollowing does not delete works or disable independently created author
+sources. Stop individual authors through the existing PATCH source endpoint.
+This feature does not recursively traverse other authors' follows or bookmarks
+and makes no remote bookmark/follow changes. The existing periodic work recheck
+continues to handle edits to older works.
