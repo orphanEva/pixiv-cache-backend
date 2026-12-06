@@ -116,3 +116,47 @@ async def test_novel_discovery_keeps_novel_archive_kind():
         (WorkType.NOVEL, 101, True, 99),
         (WorkType.NOVEL, 100, True, 99),
     ]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed_error", [False, True])
+async def test_missing_bookmark_series_does_not_abort_page(typed_error):
+    import httpx
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    from app.core.errors import PixivNotFoundError
+
+    request = httpx.Request("GET", "https://www.pixiv.net/ajax/illust/101")
+    error = (PixivNotFoundError("missing") if typed_error else
+             httpx.HTTPStatusError("missing", request=request,
+                                   response=httpx.Response(404, request=request)))
+    client = SimpleNamespace(detect_series=AsyncMock(side_effect=[error, None]))
+    service = SourceSyncService(None, client, None)
+    service.archive_queue = FakeArchiveQueue()
+
+    async def fetch(params):
+        return DiscoveryPage(items=[
+            DiscoveredWork(pixiv_id=101, work_type=WorkType.MANGA),
+            DiscoveredWork(pixiv_id=102, work_type=WorkType.NOVEL),
+        ], next_params=None)
+
+    result = await service._scan(fetch, set(), full=True, expand_series=True)
+    assert result["complete"] is True
+    assert client.detect_series.await_count == 2
+    assert len(service.archive_queue.jobs) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+async def test_series_detection_propagates_non_404(status):
+    import httpx
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+
+    request = httpx.Request("GET", "https://www.pixiv.net/ajax/illust/101")
+    error = httpx.HTTPStatusError("upstream", request=request,
+                                 response=httpx.Response(status, request=request))
+    client = SimpleNamespace(detect_series=AsyncMock(side_effect=error))
+    service = SourceSyncService(None, client, None)
+    with pytest.raises(httpx.HTTPStatusError):
+        await service._expand_bookmark_series(
+            DiscoveredWork(pixiv_id=101, work_type=WorkType.MANGA), 1, set(), 21600)
