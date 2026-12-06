@@ -1,0 +1,65 @@
+# Amore Library — 阶段一管理台
+
+本阶段不引入新的 Docker 容器、MQ、MySQL 表或 AI 推理执行器。
+使用原有 FastAPI 静态资源和 Redis，支持现有 schema v9。
+本分支基于 fix/bookmark-series-auto-expand，未合并到生产分支。
+
+## 部署
+
+在已有 Compose 项目目录中先保存 .env、docker-compose.override.yml、数据目录与数据库备份。
+保留当前 Host 网络、外部 MySQL/Redis、日志目录和数据挂载。
+建议先在独立测试环境验证，不要同时启动两个连接同一生产队列的实例。
+
+    git fetch origin
+    git status -sb
+    git switch --track origin/feat/library-dashboard-phase1
+    docker compose config --quiet
+    docker compose up -d --build --no-deps api
+
+如果已有同名本地分支，使用 git switch feat/library-dashboard-phase1 后 git pull --ff-only。
+Host 网络使用 http://服务器地址:8000/dashboard；普通 Bridge 部署按实际发布端口访问。
+旧容器的请求限流配置保持不变。
+
+## 功能
+
+- 概览：作品、作者、合集、容量、MySQL/Redis、schema、现有 worker 和队列状态。
+- 作品库：本地标题/正文搜索、类型筛选、分页、作者/合集跳转、详情、历史版本、完整性、手动刷新归档。
+- 作者、合集、作者关系、同步源状态与启停、手动同步。
+- 归档/媒体队列分页、状态过滤、终态任务重新投递。
+- 结构化日志：固定组件、级别筛选；仅展示最近 256 KiB 中最多 100 条白名单字段。
+- AI：标注/音频模式独立保存，默认 manual；单页批量选择可访问且已有本地正文的小说，登记/取消标注与音频请求，绑定当前版本号和版本 token。
+
+## 鉴权
+
+仅 GET /dashboard、/dashboard/、/dashboard/app.js、/dashboard/style.css 允许未登录读取静态壳。
+全部 API（除已有健康接口）继续验证 X-API-Key，前端不内置密钥、不写 localStorage 或 sessionStorage。
+刷新页面或退出需重新输入 API Key。HTML/日志/作品均使用文本节点而非不可信 HTML。
+本阶段不提供完整的用户会话、HTTPS、音频 Range 鉴权或多用户权限；仅可信内网或 TLS 反向代理使用。
+现有 Swagger 和 API 鉴权行为不变。
+
+## AI 阶段边界
+
+请求登记状态 waiting_for_executor 并非运行中的任务；不会调用 LLM/Drama3、不会自动扫描所有章节。
+automatic 设置只保存意图，不启动自动处理，界面明确显示调度器未接入。
+AI 设置和登记清单使用 Redis 键 pixiv:dashboard:ai:modes / pixiv:dashboard:ai:requests；
+去重键为作品 ID + 版本号 + 动作，单次最多 100 项，清单最多 2000 项。
+Redis 数据持久性取决于外部 Redis 配置，建议开启持久化并备份。
+下一阶段引入 MySQL 持久化任务账本并显式迁移这些登记；执行前重新检查版本 token、访问状态及正文。
+自动音频必须等标注完成；模式切换不自动取消手动登记，也不意味着已开始推理。
+计划服务探测周期 300 秒，真正的 LLM /v1/models、ComfyUI /system_stats、节点及资源检查属于下一阶段后台调度器。
+不更改原始正文、原归档表、请求限流器或任务重试行为。
+
+## MQ 决策
+
+原归档、同步、媒体队列已使用 Redis Streams、消费组和延迟重试。
+阶段一不增加 RabbitMQ/Kafka/RocketMQ 等依赖。AI 执行阶段优先复用队列模式；
+如需要独立跨服务消费者或可靠事件分发，再通过 broker adapter 引入现有 MQ，
+以 MySQL 事务 outbox、幂等处理和可重放事件解决双写问题。
+
+## 验收
+
+1. 访问 /dashboard，未输入 Key 不显示资料；未鉴权 GET /api/library/stats 应返回 401（有效服务端 Key 时）。
+2. 登录后检查概览、作品搜索、作者/合集筛选、任务分页及日志。
+3. 选择本地小说，登记打标与音频；重复登记应返回 duplicate，取消后可重新登记。
+4. 确认默认 manual；切换并保存 automatic 后重新打开页面应保留配置，但无推理调用。
+5. 确认原归档、同步、媒体、完整性 Worker 持续运行；原有 Pixiv 限流配置不变。
