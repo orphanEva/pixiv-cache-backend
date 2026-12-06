@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import os
 import signal
 import socket
 
 from app.core.config import get_settings
 from app.core.errors import ArchiveStorageError
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, job_id_ctx
 from app.core.maintenance import maintenance_active
 from app.core.redis_client import close_redis, get_redis
 from app.core.schema_version import ensure_schema_version
@@ -32,6 +33,7 @@ class MediaWorker:
         if self.settings.schema_check_on_startup:
             await ensure_schema_version(engine)
         await self.queue.ensure_group()
+        logger.info('media_worker_started', extra={'consumer': self.consumer})
         heartbeat = asyncio.create_task(self._heartbeat_loop())
         try:
             while not self.stop_event.is_set():
@@ -54,6 +56,9 @@ class MediaWorker:
         if job is None:
             await self.queue.ack(stream_id)
             return
+        job_token = job_id_ctx.set(job_id)
+        started = time.monotonic()
+        logger.info('media_job_started', extra={'pixiv_id': job['pixiv_id'], 'version_no': job['version_no'], 'attempts': job['attempts']})
         lease = asyncio.create_task(self._touch_job_lease(stream_id))
         acknowledge = False
         try:
@@ -62,9 +67,11 @@ class MediaWorker:
 
                 async def progress(phase):
                     await self.queue.set_phase(job_id, phase)
+                    logger.info('media_job_phase', extra={'phase': phase, 'pixiv_id': job['pixiv_id']})
 
                 result = await service.generate(job["pixiv_id"], job["version_no"], progress=progress)
             await self.queue.mark_succeeded(job_id, result)
+            logger.info('media_job_succeeded', extra={'pixiv_id': job['pixiv_id'], 'duration_ms': round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
         except Exception as exc:
             retryable = not isinstance(exc, (ValueError, LookupError, FileNotFoundError, PermissionError, ArchiveStorageError))
@@ -76,7 +83,7 @@ class MediaWorker:
             else:
                 await self.queue.mark_dead(job_id, exc, reason="retry_exhausted" if retryable else "non_retryable")
                 acknowledge = True
-            logger.warning("media_job_failed", extra={"job_id": job_id, "error_type": type(exc).__name__})
+            logger.warning("media_job_failed", extra={"job_id": job_id, "pixiv_id": job["pixiv_id"], "error_type": type(exc).__name__, "duration_ms": round((time.monotonic()-started)*1000, 2)}, exc_info=True)
         finally:
             lease.cancel()
             try:
@@ -85,6 +92,8 @@ class MediaWorker:
                 pass
             except Exception:
                 logger.warning("media_job_lease_failed", extra={"job_id": job_id})
+            finally:
+                job_id_ctx.reset(job_token)
         if acknowledge:
             await self.queue.ack(stream_id)
 
