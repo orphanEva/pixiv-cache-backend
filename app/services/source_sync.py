@@ -43,6 +43,16 @@ class SourceSyncService:
             self_account_id = await self._bind_self_account(source)
             if source.source_type in {SyncSourceType.NOVEL_SERIES, SyncSourceType.MANGA_SERIES}:
                 return await self._run_series_source(source, full=full)
+            if source.source_type == SyncSourceType.FOLLOWED_AUTHORS:
+                return await self._run_followed_authors_source(source, int(self_account_id))
+            if source.source_type == SyncSourceType.AUTHOR and not full and not source.scan_state_json:
+                last_success = source.last_success_at
+                now = now_utc()
+                if last_success is not None and now < last_success + timedelta(days=1):
+                    source.next_run_at = last_success + timedelta(days=1)
+                    await self.session.commit()
+                    return {"source_id": source_id, "complete": True,
+                            "skipped": True, "reason": "author_cooldown"}
             if source.source_type == SyncSourceType.FOLLOWED_SERIES:
                 return await self._run_followed_series_source(source, full=full)
             if source.source_type == SyncSourceType.WATCHLIST:
@@ -101,7 +111,8 @@ class SourceSyncService:
                 source.frontier_json = next_frontier
                 source.scan_state_json = None
                 source.last_success_at = now_utc()
-                delay = max(60, int(source.interval_seconds))
+                delay = max(86400 if source.source_type == SyncSourceType.AUTHOR else 60,
+                            int(source.interval_seconds))
             else:
                 source.scan_state_json = {**state, "lanes": dict(state["lanes"])}
                 delay = self.settings.sync_resume_delay_seconds
@@ -136,7 +147,7 @@ class SourceSyncService:
             return None
         if source.source_type not in {
             SyncSourceType.FOLLOWED_SERIES, SyncSourceType.WATCHLIST,
-            SyncSourceType.BOOKMARKS, SyncSourceType.AUTHOR,
+            SyncSourceType.BOOKMARKS, SyncSourceType.AUTHOR, SyncSourceType.FOLLOWED_AUTHORS,
         }:
             return None
         app_account_id = None
@@ -291,6 +302,77 @@ class SourceSyncService:
 
     async def _resolve_user_id(self, value: str) -> int:
         return await self.client.get_authenticated_user_id() if value == "self" else int(value)
+
+    async def _run_followed_authors_source(self, source: SyncSource, account_id: int) -> dict:
+        """Discover followed users in bounded pages; reuse canonical author sources."""
+        if source.remote_user_id != "self":
+            raise ValueError("Followed authors source requires self")
+        state = dict(source.scan_state_json or {})
+        if state.get("mode") != "followed_authors":
+            state = {"mode": "followed_authors", "next_params": None}
+        cursor = state.get("next_params")
+        pages = discovered = created = existing_count = 0
+        complete = False
+        for _ in range(self.settings.sync_max_pages_per_run):
+            ids, next_params = await self.client.discover_followed_authors(
+                account_id, source.restrict_mode.value, cursor)
+            if next_params is not None and (not ids or next_params == cursor):
+                raise PixivRemoteError("Following pagination did not advance")
+            # Deduplicate within each page. The persistent unique source identity
+            # also prevents duplicates across pages, lists and sync runs.
+            unique_ids = sorted(set(ids))
+            for author_id in unique_ids:
+                if author_id == account_id:
+                    continue
+                _, is_new = await self._ensure_author_subscription(
+                    author_id, include_illust=source.include_illust,
+                    include_novel=source.include_novel,
+                    interval=source.interval_seconds)
+                discovered += 1
+                created += int(is_new)
+                existing_count += int(not is_new)
+            pages += 1
+            cursor = next_params
+            complete = cursor is None
+            source.scan_state_json = None if complete else {
+                "mode": "followed_authors", "next_params": cursor}
+            now = now_utc()
+            if complete:
+                source.last_success_at = now
+            source.next_run_at = now + timedelta(seconds=(
+                max(60, int(source.interval_seconds)) if complete
+                else self.settings.sync_resume_delay_seconds))
+            source.last_error = None
+            await self.session.commit()
+            if complete:
+                break
+            if self.settings.sync_page_delay_seconds > 0:
+                await asyncio.sleep(self.settings.sync_page_delay_seconds)
+        return {"source_id": source.id, "source_type": source.source_type.value,
+                "account_id": source.account_id, "complete": complete,
+                "pages": pages, "discovered_authors": discovered,
+                "created_subscriptions": created, "existing_subscriptions": existing_count}
+
+    async def _ensure_author_subscription(
+        self, author_id: int, *, include_illust: bool, include_novel: bool, interval: int
+    ) -> tuple[SyncSource, bool]:
+        """Reuse the author ID identity, never re-enable or force an existing source."""
+        existing = (await self.session.execute(select(SyncSource).where(
+            SyncSource.source_type == SyncSourceType.AUTHOR,
+            SyncSource.remote_user_id == str(author_id),
+            SyncSource.restrict_mode == SyncRestrict.PUBLIC))).scalar_one_or_none()
+        if existing is not None:
+            return existing, False
+        # A cached work proves the author is known, not that every work was
+        # discovered. Without a successful author scan, create a new subscription.
+        subscription = SyncSource(
+            source_type=SyncSourceType.AUTHOR, remote_user_id=str(author_id),
+            restrict_mode=SyncRestrict.PUBLIC, include_illust=include_illust,
+            include_novel=include_novel, expand_series=False, enabled=True,
+            interval_seconds=max(86400, int(interval)), next_run_at=now_utc())
+        self.session.add(subscription)
+        await self.session.flush()
+        return subscription, True
 
     async def _run_followed_series_source(self, source: SyncSource, *, full: bool = False) -> dict:
         """Import the Web account's watched series as independent subscriptions."""
