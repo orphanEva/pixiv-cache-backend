@@ -661,6 +661,37 @@ class PixivPyClient(PixivClient):
             raise PixivAuthError("Pixiv authenticated user id is unavailable")
         return int(value)
 
+    async def discover_followed_authors(
+        self, user_id: int, restrict: str, next_params: dict | None = None
+    ) -> tuple[list[int], dict | None]:
+        """Read the authenticated account's following list (no remote writes)."""
+        if restrict not in {"public", "private"}:
+            raise ValueError("Invalid following visibility")
+        offset = (next_params or {}).get("offset")
+        result = await self._call(
+            self.api.user_following, user_id, restrict=restrict, offset=offset,
+            _expected_user_id=user_id,
+        )
+        data = to_dict(result)
+        if not isinstance(data, dict) or not isinstance(data.get("user_previews"), list):
+            raise PixivRemoteError("Invalid Pixiv following response")
+        ids = []
+        for preview in data["user_previews"]:
+            user = preview.get("user") if isinstance(preview, dict) else None
+            value = user.get("id") if isinstance(user, dict) else None
+            if isinstance(value, bool) or not str(value).isdigit() or int(value) <= 0:
+                raise PixivRemoteError("Invalid Pixiv following user ID")
+            ids.append(int(value))
+        next_url = data.get("next_url")
+        if not next_url:
+            return ids, None
+        params = self.api.parse_qs(next_url) or {}
+        next_offset = params.get("offset")
+        if (not str(next_offset).isdigit()
+                or int(next_offset) <= int(offset or 0) or not ids):
+            raise PixivRemoteError("Pixiv following pagination did not advance")
+        return ids, {"offset": int(next_offset)}
+
     async def discover_author_illusts(
         self, user_id: int, next_params: dict | None = None
     ) -> DiscoveryPage:
