@@ -5,13 +5,13 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis_client import get_redis
 from app.core.config import get_settings
 from app.db.session import get_session
-from app.models.work import SyncRestrict, SyncSource, SyncSourceType
+from app.models.work import AuthorRelation, SyncRestrict, SyncSource, SyncSourceType
 from app.services.cache_service import now_utc
 from app.services.sync_jobs import SyncJobQueue
 
@@ -32,7 +32,7 @@ def _validate_remote_user_id(value: str) -> str:
         return value
     if not value.isdigit() or int(value) <= 0:
         raise HTTPException(400, "user_id must be a positive Pixiv id or 'self'")
-    return value
+    return str(int(value))
 
 
 def _source_dict(source: SyncSource) -> dict:
@@ -237,6 +237,36 @@ async def upsert_novel_watchlist_source(
         interval_seconds=interval_seconds,
         run_now=run_now,
     )
+
+
+@router.get("/author-relations")
+async def list_author_relations(
+    source_author_id: str | None = Query(None, pattern=r"^[1-9][0-9]{0,31}$"),
+    target_author_id: str | None = Query(None, pattern=r"^[1-9][0-9]{0,31}$"),
+    relation: Literal["bookmark", "follow_public", "follow_private"] | None = None,
+    page: int = Query(1, ge=1, le=1000000),
+    page_size: int = Query(50, ge=1, le=200),
+    session: AsyncSession = Depends(get_session),
+):
+    """Read observed author edges, without contacting Pixiv."""
+    filters = []
+    if source_author_id is not None:
+        filters.append(AuthorRelation.source_author_id == source_author_id)
+    if target_author_id is not None:
+        filters.append(AuthorRelation.target_author_id == target_author_id)
+    if relation is not None:
+        filters.append(AuthorRelation.relation == relation)
+    total = (await session.execute(select(func.count()).select_from(AuthorRelation).where(*filters))).scalar_one()
+    rows = (await session.execute(select(AuthorRelation).where(*filters).order_by(
+        AuthorRelation.last_seen_at.desc(), AuthorRelation.source_author_id,
+        AuthorRelation.target_author_id, AuthorRelation.relation
+    ).offset((page - 1) * page_size).limit(page_size))).scalars().all()
+    return {"items": [{"source_author_id": row.source_author_id,
+                       "target_author_id": row.target_author_id,
+                       "relation": row.relation, "last_seen_at": row.last_seen_at}
+                      for row in rows],
+            "pagination": {"page": page, "page_size": page_size, "total": total,
+                           "pages": (total + page_size - 1) // page_size}}
 
 
 @router.get("/sources")
