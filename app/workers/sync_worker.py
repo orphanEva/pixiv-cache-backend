@@ -210,7 +210,7 @@ class SyncWorker:
                 "sync_job_full_rescan_queued" if followup else "sync_job_succeeded",
                 extra={"job_id": job_id, "source_id": job["source_id"],
                        "duration_ms": round((time.monotonic()-started)*1000, 2),
-                       **{key: result[key] for key in ("complete", "pages", "discovered", "archive_jobs", "related_authors", "reason") if key in result}},
+                       **{key: result[key] for key in ("source_type", "complete", "pages", "discovered", "archive_jobs", "related_authors", "reason") if key in result}},
             )
         except Exception as exc:
             await self.queue.mark_failed(job_id, exc)
