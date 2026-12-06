@@ -184,6 +184,7 @@ async def test_followed_authors_deduplicate_skip_self_and_resume(monkeypatch):
         return None, new
 
     monkeypatch.setattr(service, "_ensure_author_subscription", ensure)
+    monkeypatch.setattr(service, "_record_author_relation", AsyncMock())
     source = SimpleNamespace(
         id=10, source_type=SyncSourceType.FOLLOWED_AUTHORS,
         remote_user_id="self", account_id="1", restrict_mode=SyncRestrict.PUBLIC,
@@ -242,3 +243,88 @@ async def test_existing_author_subscription_is_reused_even_when_disabled():
     assert existing.enabled is False
     session.add.assert_not_called()
     session.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_author_graph_scans_bookmarks_and_follows_skips_self_and_resumes(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.models.work import SyncSourceType
+
+    client = SimpleNamespace(
+        discover_bookmark_illusts=AsyncMock(return_value=DiscoveryPage(items=[
+            DiscoveredWork(pixiv_id=100, work_type=WorkType.ILLUST, author_id=10),
+            DiscoveredWork(pixiv_id=101, work_type=WorkType.ILLUST, author_id=20),
+            DiscoveredWork(pixiv_id=102, work_type=WorkType.ILLUST, author_id=20),
+        ])),
+        discover_author_following=AsyncMock(return_value=([10, 20, 30], None)),
+    )
+    service = SourceSyncService(SimpleNamespace(commit=AsyncMock()), client, None)
+    monkeypatch.setattr(service.settings, "author_graph_from_bookmarks", True)
+    monkeypatch.setattr(service.settings, "author_graph_from_following", True)
+    monkeypatch.setattr(service.settings, "sync_page_delay_seconds", 0)
+    discover = AsyncMock(return_value=True)
+    archive = AsyncMock(return_value=(3, 0))
+    monkeypatch.setattr(service, "_discover_related_author", discover)
+    monkeypatch.setattr(service, "_queue_works", archive)
+    source = SimpleNamespace(id=5, source_type=SyncSourceType.AUTHOR,
+                             author_graph_depth=1, include_illust=True, include_novel=False)
+    state = {"lanes": {}}
+    first = await service._scan_author_relations(source, 10, state, page_budget=1)
+    assert first["complete"] is False
+    assert first["archive_jobs"] == 3
+    discover.assert_awaited_once_with(10, 20, "bookmark", 2, source)
+    archive.assert_awaited_once()
+    client.discover_author_following.assert_not_awaited()
+
+    second = await service._scan_author_relations(source, 10, state, page_budget=1)
+    assert second["complete"] is True
+    assert client.discover_bookmark_illusts.await_count == 1
+    assert [(call.args[1], call.args[2]) for call in discover.await_args_list] == [
+        (20, "bookmark"), (20, "follow_public"), (30, "follow_public")]
+
+
+@pytest.mark.asyncio
+async def test_author_daily_budget_does_not_create_source(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from app.services.source_sync import AuthorDiscoveryBudgetExhausted
+
+    session = SimpleNamespace(
+        execute=AsyncMock(side_effect=[
+            SimpleNamespace(scalar_one_or_none=lambda: None),
+            SimpleNamespace(scalar_one=lambda: 100),
+        ]),
+        add=Mock(),
+    )
+    service = SourceSyncService(session, None, None)
+    monkeypatch.setattr(service.settings, "author_graph_max_new_per_day", 100)
+    with pytest.raises(AuthorDiscoveryBudgetExhausted):
+        await service._ensure_author_subscription(
+            42, include_illust=True, include_novel=True, interval=86400)
+    session.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_followed_author_budget_defers_without_losing_cursor(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.models.work import SyncSourceType, SyncRestrict
+    from app.services.source_sync import AuthorDiscoveryBudgetExhausted
+
+    session = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+    client = SimpleNamespace(discover_followed_authors=AsyncMock(return_value=([42], {"offset": 60})))
+    service = SourceSyncService(session, client, None)
+    monkeypatch.setattr(service, "_bind_self_account", AsyncMock(return_value="1"))
+    monkeypatch.setattr(service, "_discover_related_author", AsyncMock(side_effect=AuthorDiscoveryBudgetExhausted()))
+    source = SimpleNamespace(
+        id=5, source_type=SyncSourceType.FOLLOWED_AUTHORS, remote_user_id="self",
+        account_id="1", restrict_mode=SyncRestrict.PUBLIC,
+        scan_state_json={"mode": "followed_authors", "next_params": {"offset": 30}},
+        last_success_at=None, include_illust=True, include_novel=True, interval_seconds=21600)
+    result = await service.run_source(source)
+    assert result["reason"] == "author_daily_budget"
+    assert result["complete"] is False
+    assert source.scan_state_json["next_params"] == {"offset": 30}
+    assert source.last_success_at is None
+    session.rollback.assert_not_awaited()
