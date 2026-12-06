@@ -6,7 +6,7 @@ import logging
 import httpx
 from datetime import timedelta
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -448,8 +448,10 @@ class SourceSyncService:
         """Reuse canonical author sources; never force or re-enable existing ones."""
         query = select(SyncSource).where(
             SyncSource.source_type == SyncSourceType.AUTHOR,
-            SyncSource.remote_user_id == str(author_id),
-            SyncSource.restrict_mode == SyncRestrict.PUBLIC)
+            or_(SyncSource.remote_user_id == str(author_id),
+                and_(SyncSource.remote_user_id == "self", SyncSource.account_id == str(author_id))),
+            SyncSource.restrict_mode == SyncRestrict.PUBLIC).order_by(
+                (SyncSource.remote_user_id == str(author_id)).desc()).limit(1)
         existing = (await self.session.execute(query)).scalar_one_or_none()
         if existing is not None:
             previous_depth = getattr(existing, "author_graph_depth", None)
@@ -511,6 +513,10 @@ class SourceSyncService:
                         page = await fetch(author_id, "public", cursor)
                         items = page.items
                         ids = [item.author_id for item in items if item.author_id]
+                        if len(ids) != len(items):
+                            logger.warning("author_relation_owner_missing", extra={
+                                "source_id": source.id, "author_id": author_id,
+                                "count": len(items) - len(ids), "relation": name})
                         next_params = page.next_params
                 except (PixivNotFoundError, httpx.HTTPStatusError) as exc:
                     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 404:
