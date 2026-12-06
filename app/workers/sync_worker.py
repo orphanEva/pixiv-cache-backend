@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import os
 import signal
 import socket
@@ -12,7 +13,7 @@ from sqlalchemy import or_, select
 from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
 from app.core.errors import ArchiveMaintenanceError
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, job_id_ctx, source_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
 from app.core.redis_client import close_redis, get_redis
 from app.core.schema_version import ensure_schema_version
@@ -174,6 +175,10 @@ class SyncWorker:
             await self.queue.ack(stream_id)
             return
 
+        job_token = job_id_ctx.set(job_id)
+        source_token = source_id_ctx.set(job['source_id'])
+        started = time.monotonic()
+        logger.info('sync_job_started', extra={'attempts': job['attempts'], 'full': bool(job.get('full'))})
         lease_task = asyncio.create_task(self._touch_job_lease(stream_id))
         disposition_saved = False
         try:
@@ -203,7 +208,9 @@ class SyncWorker:
             disposition_saved = True
             logger.info(
                 "sync_job_full_rescan_queued" if followup else "sync_job_succeeded",
-                extra={"job_id": job_id, "source_id": job["source_id"]},
+                extra={"job_id": job_id, "source_id": job["source_id"],
+                       "duration_ms": round((time.monotonic()-started)*1000, 2),
+                       **{key: result[key] for key in ("complete", "pages", "discovered", "archive_jobs", "related_authors", "reason") if key in result}},
             )
         except Exception as exc:
             await self.queue.mark_failed(job_id, exc)
@@ -214,6 +221,7 @@ class SyncWorker:
                     "job_id": job_id,
                     "source_id": job["source_id"],
                     "error_type": exc.__class__.__name__,
+                    "duration_ms": round((time.monotonic()-started)*1000, 2),
                 },
                 exc_info=True,
             )
@@ -226,8 +234,12 @@ class SyncWorker:
             except Exception:
                 logger.exception("sync_job_lease_refresh_failed", extra={"job_id": job_id})
             # A failed status write must leave the pending entry recoverable.
-            if disposition_saved:
-                await self.queue.ack(stream_id)
+            try:
+                if disposition_saved:
+                    await self.queue.ack(stream_id)
+            finally:
+                source_id_ctx.reset(source_token)
+                job_id_ctx.reset(job_token)
 
     async def _touch_job_lease(self, stream_id: str) -> None:
         interval = max(5, self.settings.sync_job_claim_idle_ms // 3000)
