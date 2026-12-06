@@ -6,6 +6,7 @@ started on demand by the client via docker compose exec -T.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -68,6 +69,19 @@ def main() -> int:
     children = {}
     failed = False
     try:
+        from app.core.config import get_settings
+        if get_settings().schema_check_on_startup:
+            from app.core.schema_version import ensure_schema_version, ensure_author_graph_schema
+            from app.db.session import engine
+
+            async def preflight():
+                try:
+                    await ensure_schema_version(engine)
+                    await ensure_author_graph_schema(engine)
+                finally:
+                    await engine.dispose()
+
+            asyncio.run(preflight())
         for name, args in SERVICES.items():
             if stopping:
                 break
