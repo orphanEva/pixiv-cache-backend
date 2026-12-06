@@ -23,6 +23,7 @@ get_library_work 获取详情和文件下载 URL；read_novel_excerpt 分段读�
 下载 URL 仍由后端 API Key 保护，不要把密钥放进 URL。
 
 同步：upsert_bookmark_source 可导入收藏，upsert_followed_series_source 导入追更合集。
+upsert_followed_authors_source 导入当前账号关注的作者，建立独立作者订阅；自动作者扫描至少间隔 24 小时。
 run_sync_source 的 full=true 请求完整扫描；后端负责断点、查新、版本保存和限速。
 更换账号凭据在后端完成，account_identity 核验后可 create_account_migration，
 将本地作品与追更合集补入当前账号。get_account_migration 查看完成情况。
