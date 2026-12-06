@@ -14,7 +14,7 @@ DROP PROCEDURE pixiv_require_schema_v8;
 
 -- 保留原有 watchlist 行，并兼容先前没有该枚举值的本地 v8。
 ALTER TABLE sync_sources
-  MODIFY COLUMN type ENUM('author','bookmarks','novel_series','manga_series','followed_series','watchlist') NOT NULL COMMENT '同步源类型：作者、收藏、小说合集、漫画合集、追更清单或兼容旧小说追更';
+  MODIFY COLUMN type ENUM('author','bookmarks','novel_series','manga_series','followed_series','watchlist','followed_authors') NOT NULL COMMENT '同步源类型：作者、收藏、小说合集、漫画合集、追更清单或兼容旧小说追更';
 
 ALTER TABLE works
   ADD COLUMN work_kind ENUM('illust','novel') NULL COMMENT '作品身份命名空间，漫画和动图属于插画' FIRST,
