@@ -45,6 +45,7 @@ def _source_dict(source: SyncSource) -> dict:
         "include_illust": source.include_illust,
         "include_novel": source.include_novel,
         "expand_series": source.expand_series,
+        "author_graph_depth": source.author_graph_depth,
         "enabled": source.enabled,
         "interval_seconds": source.interval_seconds,
         "frontier": source.frontier_json or {},
