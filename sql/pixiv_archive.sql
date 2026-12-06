@@ -147,6 +147,7 @@ CREATE TABLE sync_sources (
   include_illust TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否同步插画/漫画/Ugoira',
   include_novel TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否同步小说',
   expand_series TINYINT(1) NOT NULL DEFAULT 0 COMMENT '收藏扫描是否展开并持续订阅所属合集，默认关闭',
+  author_graph_depth INT NULL COMMENT '作者发现最短深度，NULL 表示非关系图管理',
   enabled TINYINT(1) NOT NULL DEFAULT 1 COMMENT '同步源是否启用',
   interval_seconds INT UNSIGNED NOT NULL DEFAULT 21600 COMMENT '自动同步周期，单位秒',
   frontier_json JSON COMMENT '上次成功同步保存的增量边界 JSON',
@@ -162,6 +163,14 @@ CREATE TABLE sync_sources (
   UNIQUE KEY uk_sync_source_identity (type, remote_user_id, restrict_mode),
   KEY idx_sync_due (enabled, next_run_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='作者、收藏、合集及兼容旧小说追更的持久化自动同步配置';
+
+CREATE TABLE author_relations (
+  source_author_id VARCHAR(32) NOT NULL,
+  target_author_id VARCHAR(32) NOT NULL,
+  relation VARCHAR(16) NOT NULL,
+  last_seen_at DATETIME NOT NULL,
+  PRIMARY KEY (source_author_id, target_author_id, relation)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE work_sources (
   work_kind ENUM('illust','novel') NOT NULL COMMENT '作品身份命名空间，漫画和动图属于插画',
