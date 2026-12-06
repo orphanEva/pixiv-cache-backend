@@ -1,53 +1,22 @@
-# External MySQL is REQUIRED. Initialize or upgrade its schema manually.
-# All persistent application processes run in the api container.
 services:
-  api:
+  web:
     build: .
-    image: pixiv-cache-backend:local
-    env_file: .env
+    image: pixiv-cache-web:local
+    container_name: pixiv-cache-web
+    network_mode: host
     environment:
-      PIXIV_LOG_DIR: /var/log/pixiv
-      PIXIV_SHUTDOWN_GRACE_SECONDS: "1500"
-      PIXIV_MCP_BACKEND_URL: http://127.0.0.1:8000
+      WEB_BIND_ADDRESS: "${WEB_BIND_ADDRESS:-127.0.0.1}"
+      WEB_PORT: "${WEB_PORT:-18082}"
+      PIXIV_BACKEND_URL: "${PIXIV_BACKEND_URL:-http://127.0.0.1:18081}"
     restart: unless-stopped
-    init: true
-    ports:
-      - "${API_BIND_ADDRESS:-127.0.0.1}:18081:8000"
-    volumes:
-      - ./data:/data/pixiv
-      - ./logs:/var/log/pixiv
-    depends_on:
-      redis:
-        condition: service_healthy
-    stop_grace_period: 30m
     healthcheck:
-      test: ["CMD", "python", "-m", "scripts.check_service_health"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://$$WEB_BIND_ADDRESS:$$WEB_PORT/healthz || exit 1"]
       interval: 30s
-      timeout: 10s
-      retries: 4
-      start_period: 60s
-    logging:
-      driver: json-file
-      options:
-        max-size: "20m"
-        max-file: "5"
-
-  redis:
-    image: redis:7.4-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  redis-data:

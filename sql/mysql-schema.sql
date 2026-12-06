@@ -1,2 +1,0 @@
--- RETIRED: old three-table schema. New installations MUST use sql/pixiv_archive.sql.
--- Kept as redirect rather than an accidentally executable obsolete DDL.
