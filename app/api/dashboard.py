@@ -278,3 +278,18 @@ async def dashboard_archive_queue(status: QueueState | None = None,
         job["sources"] = [sources[sid] for sid in job.get("source_ids", []) if sid in sources]
     return {"items": items, "pagination": data["pagination"],
             "retention_seconds": settings.archive_job_status_ttl_seconds}
+
+
+@router.get("/api/dashboard/workers/pool")
+async def pool_workers():
+    from app.core.config import get_settings
+    from app.workers.pool import heartbeat_key
+    settings = get_settings()
+    keys = [heartbeat_key(key, i) for i in range(1, settings.pixiv_worker_count+1)
+            for key in (settings.sync_worker_heartbeat_key, settings.archive_worker_heartbeat_key)]
+    values = await get_redis().mget(keys) if keys else []
+    def state(value):
+        return "offline" if not value else "waiting_auth" if value == "waiting_auth" else "ready"
+    return {"count": settings.pixiv_worker_count, "workers": [
+        {"index": i+1, "sync": state(values[2*i]), "archive": state(values[2*i+1])}
+        for i in range(settings.pixiv_worker_count)]}

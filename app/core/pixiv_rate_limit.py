@@ -95,6 +95,11 @@ class PixivRateLimiter:
                                        else getattr(settings, 'pixiv_rate_limit_cooldown_seconds', 300.0)))
         identity = credential or settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous'
         digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+        if getattr(settings, 'pixiv_pool_worker_index', 0):
+            # Use the original primary credential bucket, including existing cooldown.
+            digest = getattr(settings, 'pixiv_pool_primary_digest', '')
+            if not re.fullmatch(r'[0-9a-f]{64}', digest):
+                raise ValueError('Pool worker rate scope is missing or invalid')
         prefix = getattr(settings, 'pixiv_rate_limit_prefix', 'pixiv:rate')
         # Hash tag also keeps the two keys in one Redis Cluster slot.
         self.key = f'{prefix}:{{{digest}}}'

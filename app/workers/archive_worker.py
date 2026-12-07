@@ -11,6 +11,7 @@ from sqlalchemy import update
 
 from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
+from app.workers.pool import consumer_name, heartbeat_key, verify_worker_identity
 from app.core.logging import configure_logging, job_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
 from app.core.errors import PixivUnavailableError, is_retryable_archive_error
@@ -35,7 +36,9 @@ class ArchiveWorker:
         self.queue = ArchiveJobQueue(self.redis)
         self.client = PixivPyClient()
         self.stop_event = asyncio.Event()
-        self.consumer = f"{socket.gethostname()}-{os.getpid()}"
+        self.consumer = consumer_name(self.settings, socket.gethostname(), os.getpid())
+        self.pool_index = getattr(self.settings, "pixiv_pool_worker_index", 0)
+        self.pool_ready = not self.pool_index
         self._heartbeat_task: asyncio.Task | None = None
 
     async def run(self) -> None:
@@ -50,6 +53,19 @@ class ArchiveWorker:
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
+                if self.pool_index:
+                    try:
+                        async with SessionLocal() as session:
+                            self.pool_ready = await verify_worker_identity(self.settings, self.client, session)
+                    except Exception as exc:
+                        self.pool_ready = False
+                        logger.warning("pool_worker_auth_wait", extra={"error_type": type(exc).__name__, "consumer": self.consumer})
+                    if not self.pool_ready:
+                        try:
+                            await asyncio.wait_for(self.stop_event.wait(), timeout=30)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
                 promoted = await self.queue.promote_due_retries()
                 if promoted:
                     logger.info(
@@ -221,8 +237,8 @@ class ArchiveWorker:
     async def _heartbeat(self) -> None:
         """写入一次 archive worker heartbeat。"""
         await self.redis.set(
-            self.settings.archive_worker_heartbeat_key,
-            self.consumer,
+            heartbeat_key(self.settings.archive_worker_heartbeat_key, self.pool_index),
+            self.consumer if self.pool_ready else 'waiting_auth',
             ex=self.settings.archive_worker_heartbeat_ttl_seconds,
         )
 

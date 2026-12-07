@@ -145,6 +145,11 @@ class PixivPyClient(PixivClient):
                 # Never expose upstream auth errors, which can contain secrets.
                 raise PixivAuthError("Pixiv App authentication failed; update PIXIV_REFRESH_TOKEN") from None
 
+            if getattr(self.settings, 'pixiv_worker_count', 0):
+                expected = self.settings.pixiv_worker_pool_expected_user_id.strip()
+                if not expected or str(getattr(self.api, 'user_id', None)) != expected:
+                    self._next_auth_at = 0.0
+                    raise _AccountMismatchError('Pixiv pool account identity mismatch')
             self._next_auth_at = time.monotonic() + 45 * 60
 
     async def _call(self, func, *args, _expected_user_id=None, **kwargs):

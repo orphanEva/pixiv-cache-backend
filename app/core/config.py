@@ -15,6 +15,12 @@ class Settings(BaseSettings):
     # Pixiv App/Web authentication is token/cookie-only (no password login).
     pixiv_refresh_token: str = ""
     pixiv_cookie: str = ""
+    # Extra worker pairs; primary account identity must match every session.
+    pixiv_worker_count: int = Field(default=0, ge=0, le=8)
+    pixiv_worker_pool_expected_user_id: str = ""
+    # Internal values set by the supervisor, not public configuration knobs.
+    pixiv_pool_worker_index: int = Field(default=0, ge=0, le=8)
+    pixiv_pool_primary_digest: str = ""
     pixiv_request_interval_seconds: float = Field(default=2.0, ge=0)
     pixiv_rate_limit_cooldown_seconds: float = Field(default=300, ge=1)
     pixiv_rate_limit_prefix: str = "pixiv:rate"

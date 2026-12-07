@@ -724,3 +724,22 @@ or delete stored works.
 ## Independent Web dashboard
 
 The `pixiv-cache-web` branch contains a standalone Vue/Nginx frontend; this backend image has no Node.js build. See [dashboard API and deployment](docs/DASHBOARD.md). The dashboard uses the existing API and workers; do not start a second backend on the same production queues. The default backend host port is 18081, bound to loopback. All dashboard APIs require the existing X-API-Key.
+
+## Optional Redis worker pool
+
+The MCP branch's persistent supervisor supports 0–8 additional credential profiles. Each profile runs one sync consumer and one archive consumer using the existing Redis Streams consumer groups. The original workers stay active; only the original sync worker schedules sources, remote rechecks and account migration. Additional workers have independent SDK sessions, refresh tokens, optional Web cookies, distinct consumer IDs, rotating logs and heartbeat keys. The SDK obtains its access token via refresh authentication; do not configure or commit an access token.
+
+Example in the backend's existing private .env (Docker Compose env_file):
+
+```dotenv
+PIXIV_WORKER_COUNT=2
+PIXIV_WORKER_POOL_EXPECTED_USER_ID=YOUR_PRIMARY_PIXIV_USER_ID
+PIXIV_WORKER_1_REFRESH_TOKEN=YOUR_SECOND_SESSION_REFRESH_TOKEN
+PIXIV_WORKER_1_COOKIE=YOUR_SECOND_SESSION_COOKIE
+PIXIV_WORKER_2_REFRESH_TOKEN=YOUR_THIRD_SESSION_REFRESH_TOKEN
+PIXIV_WORKER_2_COOKIE=YOUR_THIRD_SESSION_COOKIE
+```
+
+All refresh tokens must be distinct and issued for the **same** primary Pixiv account. If the primary has a Web cookie, each profile must supply its own valid same-account cookie. No multi-account sharding: the current database has one active account, shared visibility state, shared account-relative cursors and bookmark/follow behavior. Other account IDs are refused before claiming new tasks. When account migration is enabled, extra workers also wait for the primary active-account row. Authentication failures pause extra workers; a crashed extra process is restarted independently with a delay. A wrong/missing profile configuration fails supervisor startup without printing credentials. Leave count zero for the original behavior. All sessions share the original Redis request pacing and cooldown, including the storage downloader; this does not multiply the rate limit or guarantee increased throughput. Do not use the pool to bypass remote access or rate limits.
+
+After updating the existing checkout and .env, rebuild/recreate only the backend api service using its original Compose configuration. Do not start a second supervisor or delete Redis data. No SQL change. Logs: archive-pool-N.jsonl and sync-pool-N.jsonl in PIXIV_LOG_DIR. The API /api/dashboard/workers/pool reports per-profile heartbeats (not secrets). Existing health checks continue to monitor the original services; pool health is informational. In-flight jobs retain the existing lease/retry/reclaim behavior; removal of a worker may require waiting for its Redis pending lease. Reduce count to zero and recreate to disable. Do not change the main account while the pool is enabled; disable pool first and complete normal account migration before configuring a new pool.

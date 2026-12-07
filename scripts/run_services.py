@@ -24,8 +24,9 @@ SERVICES = {
 }
 
 
-def service_env(name: str) -> dict[str, str]:
-    env = dict(os.environ)
+def service_env(name: str, profile=None) -> dict[str, str]:
+    from app.workers.pool import child_environment
+    env = child_environment(os.environ, profile)
     log_dir = env.get("PIXIV_LOG_DIR", "/var/log/pixiv")
     env["PIXIV_LOG_COMPONENT"] = name
     env["LOG_FILE"] = str(Path(log_dir) / (name + ".jsonl")) if log_dir else ""
@@ -54,6 +55,7 @@ def stop_children(children: dict[str, subprocess.Popen], grace: float) -> None:
 
 
 def main() -> int:
+    # Keep configured profile credentials in the supervisor only; child_environment filters them.
     os.environ.update(service_env("supervisor"))
     from app.core.logging import configure_logging
     configure_logging()
@@ -68,8 +70,14 @@ def main() -> int:
     signal.signal(signal.SIGINT, request_stop)
     children = {}
     failed = False
+    extra_services = {}
+    retry_at = {}
     try:
         from app.core.config import get_settings
+        from app.workers.pool import profiles
+        for profile in profiles(get_settings(), os.environ):
+            for role in ("archive", "sync"):
+                extra_services[f"{role}-pool-{profile.index}"] = (SERVICES[role], profile)
         if get_settings().schema_check_on_startup:
             from app.core.schema_version import ensure_schema_version, ensure_author_graph_schema
             from app.db.session import engine
@@ -89,7 +97,26 @@ def main() -> int:
                 [sys.executable, *args], env=service_env(name), start_new_session=True)
             logger.info("service_started", extra={"service": name})
         while not stopping:
-            for name, process in children.items():
+            for name, (args, profile) in extra_services.items():
+                if stopping:
+                    break
+                process = children.get(name)
+                if process is not None and process.poll() is not None:
+                    logger.warning("pool_worker_exited", extra={"service": name, "returncode": process.returncode})
+                    del children[name]
+                    retry_at[name] = time.monotonic() + 15
+                    process = None
+                if process is None and time.monotonic() >= retry_at.get(name, 0):
+                    try:
+                        children[name] = subprocess.Popen([sys.executable, *args],
+                            env=service_env(name, profile), start_new_session=True)
+                        logger.info("pool_worker_started", extra={"service": name})
+                    except OSError:
+                        logger.warning("pool_worker_start_failed", extra={"service": name})
+                        retry_at[name] = time.monotonic() + 15
+            for name, process in list(children.items()):
+                if name in extra_services:
+                    continue
                 code = process.poll()
                 if code is not None:
                     logger.error("service_exited_unexpectedly",
