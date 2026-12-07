@@ -13,7 +13,10 @@ from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
 from app.core.logging import configure_logging, job_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
-from app.core.errors import PixivUnavailableError, is_retryable_archive_error
+from app.core.errors import PixivAuthError, PixivUnavailableError, PrimaryArchiveRequired, is_retryable_archive_error
+from app.core.pixiv_rate_limit import PixivRateLimiter
+from app.clients.account_client_pool import profiles
+from app.workers.account_dispatch import AccountDispatcher
 from app.core.redis_client import close_redis, get_redis
 from app.core.schema_version import ensure_schema_version
 from app.db.session import SessionLocal, engine
@@ -34,6 +37,7 @@ class ArchiveWorker:
         self.redis = get_redis()
         self.queue = ArchiveJobQueue(self.redis)
         self.client = PixivPyClient()
+        self.circuit = PixivRateLimiter(self.redis)
         self.stop_event = asyncio.Event()
         self.consumer = f"{socket.gethostname()}-{os.getpid()}"
         self._heartbeat_task: asyncio.Task | None = None
@@ -46,10 +50,16 @@ class ArchiveWorker:
         logger.info("archive_worker_started", extra={"consumer": self.consumer})
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         try:
+            configured = profiles(self.settings, os.environ)
+            if configured:
+                await AccountDispatcher(self, configured).run()
+                return
             while not self.stop_event.is_set():
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
+                if not await self.circuit.wait_for_consumer(self.stop_event):
+                    break
                 promoted = await self.queue.promote_due_retries()
                 if promoted:
                     logger.info(
@@ -75,13 +85,15 @@ class ArchiveWorker:
 
         logger.info("archive_worker_stopped", extra={"consumer": self.consumer})
 
-    async def _process(self, stream_id: str, job_id: str) -> None:
+    async def _process(self, stream_id: str, job_id: str, *, account_index=0, client=None) -> bool:
         """处理单个归档任务，并按错误类型决定重试或进入 DLQ。"""
         job = await self.queue.mark_running(job_id, self.consumer)
         if job is None:
             await self.queue.ack(stream_id)
             return
 
+        account_label = f'account-{account_index}' if account_index else 'primary'
+        await self.redis.hset(self.queue.status_key(job_id),'execution_account',account_label)
         job_token = job_id_ctx.set(job_id)
         started = time.monotonic()
         logger.info(
@@ -90,14 +102,15 @@ class ArchiveWorker:
                 "job_id": job_id,
                 "pixiv_id": job["pixiv_id"],
                 "kind": job["kind"],
-                "attempts": job["attempts"],
+                "attempts": job["attempts"], "execution_account": account_label,
             },
         )
         lease_task = asyncio.create_task(self._touch_job_lease(stream_id))
         acknowledge = False
+        auth_failed = False
         try:
             async with MaintenanceWriter(self.redis), SessionLocal() as session:
-                service = CacheService(session, self.client, redis_client=self.redis)
+                service = CacheService(session, client if client is not None else self.client, redis_client=self.redis)
                 result = await service._get(
                     int(job["pixiv_id"]),
                     WorkType(job["kind"]),
@@ -130,7 +143,14 @@ class ArchiveWorker:
                         "kind": job["kind"], "source_ids": (latest_job or job).get("source_ids") or [],
                         "duration_ms": round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
+        except PrimaryArchiveRequired as exc:
+            if not account_index:
+                raise
+            # Only a local routing decision; never redirect a remote 401/403/429.
+            await self.queue.schedule_retry(stream_id,job_id,exc,delay_seconds=1,primary_only=True)
+            logger.info('archive_job_primary_required',extra={'job_id':job_id,'execution_account':account_label})
         except Exception as exc:
+            auth_failed = bool(account_index and isinstance(exc,PixivAuthError))
             retryable = is_retryable_archive_error(exc)
             attempts = int(job.get("attempts") or 0)
             if retryable and attempts < self.settings.archive_job_max_attempts:
@@ -180,6 +200,7 @@ class ArchiveWorker:
                 job_id_ctx.reset(job_token)
         if acknowledge:
             await self.queue.ack(stream_id)
+        return auth_failed
 
     async def _update_series_member(self, job: dict, status: str, exc: Exception | None = None) -> None:
         """归档终态回写到合集成员记录；不记录包含凭据的上游异常正文。"""

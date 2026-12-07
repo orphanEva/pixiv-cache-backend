@@ -33,6 +33,10 @@ def rate_limit_payload(payload) -> bool:
     )
 
 
+def response_is_challenge(response) -> bool:
+    return str((getattr(response, "headers", None) or {}).get("cf-mitigated", "")).strip().lower() == "challenge"
+
+
 def response_is_rate_limit(response) -> bool:
     """Some Pixiv endpoints report rate_limit inside HTTP 400/403 or 200."""
     if response.status_code == 429:
@@ -46,22 +50,29 @@ def response_is_rate_limit(response) -> bool:
 # Redis TIME avoids clock skew between containers. A request only claims the
 # current slot, rather than reserving future slots that could bypass a new 429.
 _ACQUIRE = """
+if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local next_at = tonumber(redis.call('GET', KEYS[1]) or '0')
-local cool_at = tonumber(redis.call('GET', KEYS[2]) or '0')
-local ready = math.max(next_at, cool_at)
+local ready = 0
+for _, i in ipairs({1,2,4,5}) do
+    ready = math.max(ready, tonumber(redis.call('GET', KEYS[i]) or '0'))
+end
 if ready > now then return ready - now end
 redis.call('SET', KEYS[1], now + tonumber(ARGV[1]), 'PX', math.max(1000, tonumber(ARGV[1]) * 2))
+redis.call('SET', KEYS[4], now + tonumber(ARGV[2]), 'PX', math.max(1000, tonumber(ARGV[2]) * 2))
 return 0
 """
 
 _COOLDOWN = """
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local current = tonumber(redis.call('GET', KEYS[1]) or '0')
-local until_at = math.max(current, now + tonumber(ARGV[1]))
-redis.call('SET', KEYS[1], until_at, 'PX', math.max(1000, until_at - now))
+local until_at = now + tonumber(ARGV[1])
+for _, key in ipairs(KEYS) do
+    until_at = math.max(until_at, tonumber(redis.call('GET', key) or '0'))
+end
+for _, key in ipairs(KEYS) do
+    redis.call('SET', key, until_at, 'PX', math.max(1000, until_at - now))
+end
 return until_at - now
 """
 
@@ -86,7 +97,7 @@ def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> fl
 class PixivRateLimiter:
     def __init__(self, redis_client=None, *, credential: str | None = None,
                  interval_seconds: float | None = None,
-                 cooldown_seconds: float | None = None) -> None:
+                 cooldown_seconds: float | None = None, account_id: str | None = None) -> None:
         settings = get_settings()
         self.redis = redis_client
         self.interval = max(0.0, float(interval_seconds if interval_seconds is not None
@@ -98,6 +109,19 @@ class PixivRateLimiter:
         prefix = getattr(settings, 'pixiv_rate_limit_prefix', 'pixiv:rate')
         # Hash tag also keeps the two keys in one Redis Cluster slot.
         self.key = f'{prefix}:{{{digest}}}'
+        self.global_key = self.key
+        self.global_interval = self.interval
+        if account_id is not None:
+            if not re.fullmatch(r'[1-9][0-9]*', account_id):
+                raise ValueError('Invalid account ID')
+            # Same Redis hash slot as the original primary request bucket.
+            primary = settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous'
+            primary_digest = hashlib.sha256(primary.encode('utf-8')).hexdigest()
+            self.global_key = f'{prefix}:{{{primary_digest}}}'
+            self.key = self.global_key + ':account:' + account_id
+            self.global_interval = float(settings.pixiv_request_interval_seconds)
+            if min(self.global_interval, self.interval) <= 0:
+                raise ValueError('Account pool requires positive pacing')
 
     def _redis(self):
         if self.redis is None:
@@ -112,13 +136,16 @@ class PixivRateLimiter:
         while True:
             try:
                 delay_ms = int(await self._redis().eval(
-                    _ACQUIRE, 2, self.key + ':next', self.key + ':cooldown',
-                    max(1, math.ceil(self.interval * 1000)),
+                    _ACQUIRE, 6, self.key + ':next', self.key + ':cooldown', self.key + ':manual_pause',
+                    self.global_key + ':next', self.global_key + ':cooldown', self.global_key + ':manual_pause',
+                    max(1, math.ceil(self.interval * 1000)), max(1, math.ceil(self.global_interval * 1000)),
                 ))
             except Exception:
                 # Do not silently send an unthrottled burst when Redis is down.
                 raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
-            if delay_ms <= 0:
+            if delay_ms < 0:
+                raise PixivUnavailableError('Pixiv remote requests manually paused; operator review required')
+            if delay_ms == 0:
                 return
             await asyncio.sleep(min(delay_ms / 1000, 1.0))
 
@@ -127,7 +154,43 @@ class PixivRateLimiter:
             return
         delay = max(self.cooldown, retry_after_seconds(retry_after) or 0.0)
         try:
-            await self._redis().eval(_COOLDOWN, 1, self.key + ':cooldown',
+            await self._redis().eval(_COOLDOWN, 2, self.key + ':cooldown', self.global_key + ':cooldown',
                                      max(1, math.ceil(delay * 1000)))
         except Exception:
             raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
+
+    async def pause(self, reason="operator_pause") -> None:
+        if reason not in {"operator_pause", "challenge"}:
+            raise ValueError("Unknown pause reason")
+        await self._redis().set(self.global_key + ':manual_pause', reason)
+
+    async def resume(self) -> None:
+        # A manual resume never clears a server-directed cooldown.
+        await self._redis().delete(self.global_key + ':manual_pause')
+
+    async def status(self) -> dict:
+        try:
+            async with self._redis().pipeline(transaction=True) as pipe:
+                pipe.get(self.global_key + ':manual_pause')
+                pipe.pttl(self.global_key + ':cooldown')
+                pipe.pttl(self.key + ':cooldown')
+                pause, global_ttl, local_ttl = await pipe.execute()
+            return {"state": "manual_pause" if pause else "cooldown" if max(global_ttl, local_ttl) > 0 else "ready",
+                    "reason": pause if pause in {"challenge", "operator_pause"} else None,
+                    "cooldown_ms": max(0, global_ttl, local_ttl),
+                    "account_cooldown_ms": max(0, local_ttl),
+                    "shared_cooldown_ms": max(0, global_ttl)}
+        except Exception:
+            raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
+
+    async def wait_for_consumer(self, stop_event: asyncio.Event) -> bool:
+        if self.interval <= 0:  # offline tests only
+            return not stop_event.is_set()
+        while not stop_event.is_set():
+            if (await self.status())["state"] == "ready":
+                return True
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
+        return False

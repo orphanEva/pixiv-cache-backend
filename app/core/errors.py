@@ -88,3 +88,7 @@ def is_retryable_archive_error(exc: Exception) -> bool:
     ):
         return True
     return type(exc) is PixivRemoteError
+
+
+class PrimaryArchiveRequired(Exception):
+    """Local routing condition, not an upstream denial or retryable rate-limit error."""

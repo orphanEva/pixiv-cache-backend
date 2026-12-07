@@ -4,6 +4,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -18,8 +19,9 @@ source_id_ctx: contextvars.ContextVar[int | None] = contextvars.ContextVar("sour
 def redact(message: str) -> str:
     """避免在日志中记录后端密钥、Pixiv Token/Cookie。"""
     settings = get_settings()
+    account_secrets = [v for k,v in os.environ.items() if re.fullmatch(r'PIXIV_ACCOUNT_\d+_(REFRESH_TOKEN|COOKIE|ACCESS_TOKEN)', k)]
     for value in (settings.api_key, settings.pixiv_refresh_token, settings.pixiv_cookie,
-                  settings.database_url, settings.redis_url, os.getenv("PIXIV_MCP_API_KEY", "")):
+                  settings.database_url, settings.redis_url, os.getenv("PIXIV_MCP_API_KEY", ""), *account_secrets):
         if value and len(value) >= 8:
             message = message.replace(value, "[REDACTED]")
     return message
@@ -45,7 +47,7 @@ class JsonFormatter(logging.Formatter):
             "discovered", "created_subscriptions", "complete", "skipped_fresh",
             "next_run_at", "daily_limit", "retry_in_seconds", "dead_reason",
             "reason", "full", "archive_jobs", "related_authors", "returncode",
-            "service", "schema_version", "phase", "version_no", "source_ids",
+            "service", "schema_version", "phase", "version_no", "source_ids", "execution_account",
         ):
             value = getattr(record, key, None)
             if value is not None:

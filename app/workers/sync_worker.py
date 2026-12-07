@@ -12,6 +12,7 @@ from sqlalchemy import or_, select
 
 from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
+from app.core.pixiv_rate_limit import PixivRateLimiter
 from app.core.errors import ArchiveMaintenanceError
 from app.core.logging import configure_logging, job_id_ctx, source_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
@@ -34,6 +35,7 @@ class SyncWorker:
         self.redis = get_redis()
         self.queue = SyncJobQueue(self.redis)
         self.client = PixivPyClient()
+        self.circuit = PixivRateLimiter(self.redis)
         self.stop_event = asyncio.Event()
         self.consumer = f"{socket.gethostname()}-{os.getpid()}"
         self._heartbeat_task: asyncio.Task | None = None
@@ -55,6 +57,8 @@ class SyncWorker:
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
+                if not await self.circuit.wait_for_consumer(self.stop_event):
+                    break
                 await self._migrate_account_if_needed()
                 if self._account_superseded:
                     await asyncio.sleep(2)
@@ -65,6 +69,8 @@ class SyncWorker:
                     await asyncio.sleep(2)
                     continue
                 await self._schedule_remote_rechecks()
+                if not await self.circuit.wait_for_consumer(self.stop_event):
+                    break
                 item = await self.queue.read_one(
                     self.consumer,
                     block_ms=self.settings.sync_worker_block_ms,

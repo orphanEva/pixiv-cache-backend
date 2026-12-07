@@ -176,7 +176,7 @@ _RESULT_FIELDS = ("complete", "pages", "discovered", "archive_jobs", "skipped_fr
 def _queue_summary(job: dict) -> dict:
     fields = ("job_id", "status", "kind", "pixiv_id", "source_id", "source_ids",
               "attempts", "created_at", "started_at", "finished_at", "retry_at", "error_type",
-              "display_title", "display_author_id", "display_author_name")
+              "display_title", "display_author_id", "display_author_name", "execution_account")
     out = {k: job[k] for k in fields if k in job}
     # IDs remain exact in JavaScript; no raw exception, result or remote cursor.
     if "pixiv_id" in out:
@@ -278,3 +278,34 @@ async def dashboard_archive_queue(status: QueueState | None = None,
         job["sources"] = [sources[sid] for sid in job.get("source_ids", []) if sid in sources]
     return {"items": items, "pagination": data["pagination"],
             "retention_seconds": settings.archive_job_status_ttl_seconds}
+
+
+@router.get("/api/dashboard/accounts/pool")
+async def archive_account_pool():
+    from app.workers.account_dispatch import heartbeat_key
+    settings = get_settings()
+    values = await get_redis().mget([heartbeat_key(settings,i) for i in range(settings.pixiv_account_count+1)])
+    return {"count": settings.pixiv_account_count, "accounts":[
+        {"index":i,"state":v or "offline"} for i,v in enumerate(values)]}
+
+
+@router.get("/api/dashboard/remote-circuit")
+async def remote_circuit():
+    from app.core.pixiv_rate_limit import PixivRateLimiter
+    return await PixivRateLimiter(get_redis()).status()
+
+
+@router.post("/api/dashboard/remote-circuit/pause")
+async def pause_remote_circuit():
+    from app.core.pixiv_rate_limit import PixivRateLimiter
+    limiter = PixivRateLimiter(get_redis())
+    await limiter.pause()
+    return await limiter.status()
+
+
+@router.post("/api/dashboard/remote-circuit/resume")
+async def resume_remote_circuit():
+    from app.core.pixiv_rate_limit import PixivRateLimiter
+    limiter = PixivRateLimiter(get_redis())
+    await limiter.resume()
+    return await limiter.status()

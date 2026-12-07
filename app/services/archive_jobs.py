@@ -386,6 +386,7 @@ return 1
         exc: Exception,
         *,
         delay_seconds: int,
+        primary_only: bool = False,
     ) -> None:
         """把失败任务放入延迟重试集合，并原子 ACK 当前 Stream 消息。"""
         retry_epoch = time.time() + max(1, int(delay_seconds))
@@ -418,6 +419,9 @@ return 1
                 self.source_key(job_id),
                 self.settings.archive_job_status_ttl_seconds,
             )
+            if primary_only:
+                pipe.hset(self.status_key(job_id), 'primary_only', '1')
+                pipe.hincrby(self.status_key(job_id), 'attempts', -1)
             pipe.expire(dedupe, self.settings.archive_job_dedupe_ttl_seconds)
             pipe.zadd(self.retry_zset, {job_id: retry_epoch})
             pipe.xack(self.stream, self.group, stream_id)

@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     # Pixiv App/Web authentication is token/cookie-only (no password login).
     pixiv_refresh_token: str = ""
     pixiv_cookie: str = ""
+    pixiv_account_count: int = Field(default=0, ge=0, le=8)
+    pixiv_primary_user_id: str = ""
     pixiv_request_interval_seconds: float = Field(default=2.0, ge=0)
     pixiv_rate_limit_cooldown_seconds: float = Field(default=300, ge=1)
     pixiv_rate_limit_prefix: str = "pixiv:rate"

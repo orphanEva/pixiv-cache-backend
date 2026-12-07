@@ -17,7 +17,8 @@ from app.clients.pixiv_mapper import (
 )
 from app.clients.pixiv_web_client import PixivWebClient
 from app.core.config import get_settings
-from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, response_is_rate_limit
+from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, response_is_rate_limit, response_is_challenge
+from app.clients.account_client_pool import require_public_work
 from app.core.errors import (
     PixivAuthError,
     PixivNotFoundError,
@@ -85,13 +86,18 @@ class PixivPyClient(PixivClient):
     shared SDK instance, including auth(), therefore pass through _api_lock.
     """
 
-    def __init__(self, *, rate_limiter: PixivRateLimiter | None = None) -> None:
+    def __init__(self, *, rate_limiter: PixivRateLimiter | None = None,
+                 refresh_token: str | None = None, cookie: str | None = None,
+                 expected_user_id: str | None = None, public_only: bool = False) -> None:
         self.settings = get_settings()
         self.api = _StatusAwareAppAPI(timeout=self.settings.download_timeout_seconds)
-        self.refresh_token = self.settings.pixiv_refresh_token.strip()
+        self.refresh_token = (self.settings.pixiv_refresh_token if refresh_token is None else refresh_token).strip()
+        self.expected_user_id = expected_user_id
+        self.public_only = public_only
+        self._explicit_credentials = refresh_token is not None or cookie is not None
         self._injected_rate_limiter = rate_limiter
         self.rate_limiter = rate_limiter or PixivRateLimiter(credential=self.refresh_token)
-        self.web = PixivWebClient(cookie=self.settings.pixiv_cookie, rate_limiter=self.rate_limiter)
+        self.web = PixivWebClient(cookie=self.settings.pixiv_cookie if cookie is None else cookie, rate_limiter=self.rate_limiter)
         self._auth_lock = asyncio.Lock()
         self._api_lock = asyncio.Lock()
         self._credentials_lock = asyncio.Lock()
@@ -117,6 +123,9 @@ class PixivPyClient(PixivClient):
                 raise
             except Exception as exc:
                 response = _exception_response(exc)
+                if response is not None and response_is_challenge(response):
+                    await self.rate_limiter.pause('challenge')
+                    raise PixivUnavailableError('Pixiv verification challenge; operator review required') from None
                 if response is not None and response_is_rate_limit(response):
                     await self.rate_limiter.penalize(response.headers.get('Retry-After'))
                     raise PixivUnavailableError('Pixiv rate limit reached') from None
@@ -145,6 +154,9 @@ class PixivPyClient(PixivClient):
                 # Never expose upstream auth errors, which can contain secrets.
                 raise PixivAuthError("Pixiv App authentication failed; update PIXIV_REFRESH_TOKEN") from None
 
+            if self.expected_user_id is not None and str(getattr(self.api,'user_id',None)) != self.expected_user_id:
+                self._next_auth_at = 0.0
+                raise _AccountMismatchError('Auxiliary account identity mismatch')
             self._next_auth_at = time.monotonic() + 45 * 60
 
     async def _call(self, func, *args, _expected_user_id=None, **kwargs):
@@ -327,6 +339,8 @@ class PixivPyClient(PixivClient):
         result = await self._call(self.api.illust_detail, pixiv_id)
         data = to_dict(result)
         illust = data.get("illust") if isinstance(data, dict) and "illust" in data else data
+        if self.public_only:
+            require_public_work(illust)
         snapshot = build_illust_snapshot(illust, pixiv_id)
         if snapshot.work_type == WorkType.MANGA:
             try:
@@ -380,6 +394,8 @@ class PixivPyClient(PixivClient):
         Settings may be refreshed by the application, or all processes can simply
         be restarted after editing .env. No request silently reloads credentials.
         """
+        if self._explicit_credentials:
+            raise PixivAuthError('Explicit account credentials require a process restart to reload')
         if self._credentials_lock.locked():
             raise PixivUnavailableError('Pixiv account operation is active; reload after it finishes')
         async with self._credentials_lock:
@@ -412,6 +428,8 @@ class PixivPyClient(PixivClient):
 
     async def ensure_series_followed(self, series_type: str, series_id: int, *,
                                      expected_user_id: str | int | None = None) -> bool:
+        if self.public_only:
+            raise PixivAuthError('Auxiliary archive account cannot modify follows')
         async with self._credentials_lock:
             app_id = str(await self.get_authenticated_user_id())
             if expected_user_id is not None and str(expected_user_id) != app_id:
@@ -420,6 +438,12 @@ class PixivPyClient(PixivClient):
                                                          expected_user_id=app_id)
 
     async def get_novel_snapshot(self, pixiv_id: int) -> RemoteSnapshot:
+        if self.public_only:
+            detail = to_dict(await self._call(self.api.novel_detail, pixiv_id))
+            novel = detail.get('novel') if isinstance(detail, dict) and 'novel' in detail else detail
+            require_public_work(novel)
+            text = await self._call(self.api.novel_text, pixiv_id)
+            return build_novel_snapshot(novel, text, pixiv_id)
         # gather() is kept so callers do not depend on ordering, while _api_lock
         # guarantees the shared PixivPy instance itself is never used concurrently.
         detail_result, text_result = await asyncio.gather(
@@ -435,6 +459,8 @@ class PixivPyClient(PixivClient):
         snapshot: RemoteSnapshot | None = None,
         expected_user_id: str | int | None = None,
     ) -> bool:
+        if self.public_only:
+            raise PixivAuthError('Auxiliary archive account cannot modify bookmarks')
         async with self._credentials_lock:
             return await self._ensure_bookmarked(pixiv_id, work_type, restrict=restrict,
                 snapshot=snapshot, expected_user_id=expected_user_id)

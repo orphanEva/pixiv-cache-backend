@@ -20,7 +20,7 @@ from app.core.redis_lock import RenewingRedisLock
 from app.core.maintenance import require_writes_allowed
 from app.core.errors import (
     PixivAuthError, PixivNotFoundError, PixivRemoteError,
-    PixivRestrictedError, PixivUnavailableError,
+    PixivRestrictedError, PixivUnavailableError, PrimaryArchiveRequired,
 )
 from app.models.work import (
     CurrentFile, PixivAsset, PixivVersion, PixivWork, Series, SeriesMember,
@@ -52,6 +52,9 @@ class CacheService:
         self.session = session
         self.client = client
         self.storage = LocalStorage()
+        self.public_only = bool(getattr(client, 'public_only', False))
+        if self.public_only:
+            self.storage.rate_limiter = client.rate_limiter
         self.settings = get_settings()
         if redis_client is None:
             from app.core.redis_client import get_redis
@@ -89,6 +92,8 @@ class CacheService:
     async def _get(self, pixiv_id: int, work_type: WorkType, refresh: bool, bypass_ttl: bool = False, bookmark_if_missing: bool = False) -> WorkResponse:
         work_kind, work_id = work_identity(work_type, pixiv_id)
         work = await self._load(pixiv_id, work_type)
+        if self.public_only and (work is not None or bookmark_if_missing):
+            raise PrimaryArchiveRequired('Existing work or account-bound operation')
         if work and not refresh:
             self._require_local_access(work)
             return self._to_response(work, "local")
@@ -110,6 +115,8 @@ class CacheService:
         )
         if not await lock.acquire():
             work = await self._load(pixiv_id, work_type)
+            if self.public_only and work is not None:
+                raise PrimaryArchiveRequired('Existing work requires primary validation')
             if work:
                 self._require_local_access(work)
                 return self._to_response(work, "local-lock-timeout")
@@ -120,6 +127,8 @@ class CacheService:
             # before this request acquires its per-work lock.
             await require_writes_allowed(self.redis)
             work = await self._load(pixiv_id, work_type)
+            if self.public_only and (work is not None or bookmark_if_missing):
+                raise PrimaryArchiveRequired('Work was archived concurrently or is account-bound')
             if work and not refresh:
                 self._require_local_access(work)
                 return self._to_response(work, "local")
@@ -419,7 +428,7 @@ class CacheService:
             await self.session.execute(statement)
 
     async def _mark_remote_status(self, work: PixivWork | None, status: WorkStatus, reason: str) -> None:
-        if work is None:
+        if work is None or self.public_only:
             return
         if status in (WorkStatus.UNAVAILABLE, WorkStatus.ERROR) and not cache_read_allowed(work.status.value):
             # A timeout is not evidence that previous access revocation was lifted.
