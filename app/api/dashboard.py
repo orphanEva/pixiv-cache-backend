@@ -293,3 +293,42 @@ async def pool_workers():
     return {"count": settings.pixiv_worker_count, "workers": [
         {"index": i+1, "sync": state(values[2*i]), "archive": state(values[2*i+1])}
         for i in range(settings.pixiv_worker_count)]}
+
+
+@router.get("/api/dashboard/remote-circuit")
+async def remote_circuit():
+    from app.core.pixiv_rate_limit import PixivRateLimiter
+    return await PixivRateLimiter(get_redis()).status()
+
+
+@router.post("/api/dashboard/remote-circuit/pause")
+async def pause_remote_circuit():
+    from app.core.pixiv_rate_limit import PixivRateLimiter
+    limiter = PixivRateLimiter(get_redis())
+    await limiter.pause()
+    return await limiter.status()
+
+
+@router.post("/api/dashboard/remote-circuit/resume")
+async def resume_remote_circuit():
+    from app.core.pixiv_rate_limit import PixivRateLimiter
+    limiter = PixivRateLimiter(get_redis())
+    await limiter.resume()
+    return await limiter.status()
+
+
+@router.get("/api/dashboard/workers/async")
+async def async_workers():
+    from app.core.config import get_settings
+    from app.workers.async_pool import slot_heartbeat
+    settings = get_settings()
+    groups = {}
+    for role, count, base in (
+        ("sync", settings.pixiv_sync_concurrency, settings.sync_worker_heartbeat_key),
+        ("archive", settings.pixiv_archive_concurrency, settings.archive_worker_heartbeat_key),
+    ):
+        values = await get_redis().mget([slot_heartbeat(base, i) for i in range(count)])
+        groups[role] = [{"slot": i, "state": "offline" if not value else
+                         "waiting_auth" if value == "waiting_auth" else "running"}
+                        for i, value in enumerate(values)]
+    return groups

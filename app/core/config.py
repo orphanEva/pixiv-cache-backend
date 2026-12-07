@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     pixiv_refresh_token: str = ""
     pixiv_cookie: str = ""
     # Extra worker pairs; primary account identity must match every session.
+    pixiv_sync_concurrency: int = Field(default=1, ge=1, le=8)
+    pixiv_archive_concurrency: int = Field(default=1, ge=1, le=8)
     pixiv_worker_count: int = Field(default=0, ge=0, le=8)
     pixiv_worker_pool_expected_user_id: str = ""
     # Internal values set by the supervisor, not public configuration knobs.

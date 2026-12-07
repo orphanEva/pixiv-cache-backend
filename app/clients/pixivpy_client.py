@@ -17,7 +17,7 @@ from app.clients.pixiv_mapper import (
 )
 from app.clients.pixiv_web_client import PixivWebClient
 from app.core.config import get_settings
-from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, response_is_rate_limit
+from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, response_is_rate_limit, response_is_challenge
 from app.core.errors import (
     PixivAuthError,
     PixivNotFoundError,
@@ -117,6 +117,9 @@ class PixivPyClient(PixivClient):
                 raise
             except Exception as exc:
                 response = _exception_response(exc)
+                if response is not None and response_is_challenge(response):
+                    await self.rate_limiter.pause('challenge')
+                    raise PixivUnavailableError('Pixiv verification challenge; operator review required') from None
                 if response is not None and response_is_rate_limit(response):
                     await self.rate_limiter.penalize(response.headers.get('Retry-After'))
                     raise PixivUnavailableError('Pixiv rate limit reached') from None

@@ -12,6 +12,8 @@ from sqlalchemy import update
 from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
 from app.workers.pool import consumer_name, heartbeat_key, verify_worker_identity
+from app.workers.async_pool import active_account_matches, run_consumer_pool, slot_consumer, slot_heartbeat
+from app.core.pixiv_rate_limit import PixivRateLimiter
 from app.core.logging import configure_logging, job_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
 from app.core.errors import PixivAuthError, PixivUnavailableError, is_retryable_archive_error
@@ -29,14 +31,16 @@ logger = logging.getLogger(__name__)
 class ArchiveWorker:
     """执行真正的 Pixiv 归档任务，并负责失败重试与死信落盘。"""
 
-    def __init__(self) -> None:
+    def __init__(self, slot: int = 0) -> None:
         """初始化 Redis 队列、Pixiv 客户端和 worker 身份。"""
         self.settings = get_settings()
         self.redis = get_redis()
         self.queue = ArchiveJobQueue(self.redis)
         self.client = PixivPyClient()
         self.stop_event = asyncio.Event()
-        self.consumer = consumer_name(self.settings, socket.gethostname(), os.getpid())
+        self.slot = slot
+        self.consumer = slot_consumer(consumer_name(self.settings, socket.gethostname(), os.getpid()), slot)
+        self.circuit = PixivRateLimiter(self.redis)
         self.pool_index = getattr(self.settings, "pixiv_pool_worker_index", 0)
         self.pool_ready = not self.pool_index
         self._heartbeat_task: asyncio.Task | None = None
@@ -53,6 +57,8 @@ class ArchiveWorker:
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
+                if not await self.circuit.wait_for_consumer(self.stop_event):
+                    break
                 if getattr(self.settings, 'pixiv_worker_count', 0):
                     try:
                         async with SessionLocal() as session:
@@ -67,12 +73,14 @@ class ArchiveWorker:
                         except asyncio.TimeoutError:
                             pass
                         continue
-                promoted = await self.queue.promote_due_retries()
+                promoted = await self.queue.promote_due_retries() if not self.slot else 0
                 if promoted:
                     logger.info(
                         "archive_retry_promoted",
                         extra={"count": promoted},
                     )
+                if not await self.circuit.wait_for_consumer(self.stop_event):
+                    break
                 item = await self.queue.read_one(
                     self.consumer,
                     block_ms=self.settings.archive_worker_block_ms,
@@ -115,6 +123,7 @@ class ArchiveWorker:
         try:
             async with MaintenanceWriter(self.redis), SessionLocal() as session:
                 service = CacheService(session, self.client, redis_client=self.redis)
+                service.auxiliary_auth = bool(self.slot or self.pool_index)
                 result = await service._get(
                     int(job["pixiv_id"]),
                     WorkType(job["kind"]),
@@ -148,7 +157,7 @@ class ArchiveWorker:
                         "duration_ms": round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
         except Exception as exc:
-            pool_auth_failure = bool(self.pool_index and isinstance(exc, PixivAuthError))
+            pool_auth_failure = bool((self.pool_index or self.slot) and isinstance(exc, PixivAuthError))
             if pool_auth_failure:
                 self.pool_ready = False
             retryable = pool_auth_failure or is_retryable_archive_error(exc)
@@ -241,7 +250,7 @@ class ArchiveWorker:
     async def _heartbeat(self) -> None:
         """写入一次 archive worker heartbeat。"""
         await self.redis.set(
-            heartbeat_key(self.settings.archive_worker_heartbeat_key, self.pool_index),
+            slot_heartbeat(heartbeat_key(self.settings.archive_worker_heartbeat_key, self.pool_index), self.slot),
             self.consumer if self.pool_ready else 'waiting_auth',
             ex=self.settings.archive_worker_heartbeat_ttl_seconds,
         )
@@ -254,15 +263,22 @@ class ArchiveWorker:
 async def main() -> None:
     """archive worker 进程入口。"""
     configure_logging()
-    worker = ArchiveWorker()
+    settings = get_settings()
+    count = 1 if settings.pixiv_pool_worker_index else settings.pixiv_archive_concurrency
+    if count > 1 and settings.pixiv_request_interval_seconds <= 0:
+        raise ValueError("Concurrent consumers require positive request pacing")
+    workers = [ArchiveWorker(slot=i) for i in range(count)]
+    def stop_all():
+        for worker in workers:
+            worker.stop()
     loop = asyncio.get_running_loop()
     for name in (signal.SIGTERM, signal.SIGINT):
         try:
-            loop.add_signal_handler(name, worker.stop)
+            loop.add_signal_handler(name, stop_all)
         except NotImplementedError:
             pass
     try:
-        await worker.run()
+        await run_consumer_pool(workers)
     finally:
         await close_redis()
         await engine.dispose()
