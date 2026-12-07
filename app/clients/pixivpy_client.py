@@ -17,7 +17,7 @@ from app.clients.pixiv_mapper import (
 )
 from app.clients.pixiv_web_client import PixivWebClient
 from app.core.config import get_settings
-from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, response_is_rate_limit, response_is_challenge
+from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, response_is_rate_limit
 from app.core.errors import (
     PixivAuthError,
     PixivNotFoundError,
@@ -117,9 +117,6 @@ class PixivPyClient(PixivClient):
                 raise
             except Exception as exc:
                 response = _exception_response(exc)
-                if response is not None and response_is_challenge(response):
-                    await self.rate_limiter.pause('challenge')
-                    raise PixivUnavailableError('Pixiv verification challenge; operator review required') from None
                 if response is not None and response_is_rate_limit(response):
                     await self.rate_limiter.penalize(response.headers.get('Retry-After'))
                     raise PixivUnavailableError('Pixiv rate limit reached') from None
@@ -148,11 +145,6 @@ class PixivPyClient(PixivClient):
                 # Never expose upstream auth errors, which can contain secrets.
                 raise PixivAuthError("Pixiv App authentication failed; update PIXIV_REFRESH_TOKEN") from None
 
-            if getattr(self.settings, 'pixiv_worker_count', 0):
-                expected = self.settings.pixiv_worker_pool_expected_user_id.strip()
-                if not expected or str(getattr(self.api, 'user_id', None)) != expected:
-                    self._next_auth_at = 0.0
-                    raise _AccountMismatchError('Pixiv pool account identity mismatch')
             self._next_auth_at = time.monotonic() + 45 * 60
 
     async def _call(self, func, *args, _expected_user_id=None, **kwargs):
@@ -416,10 +408,7 @@ class PixivPyClient(PixivClient):
 
     async def get_authenticated_web_user_id(self, *, force: bool = False) -> int:
         async with self._credentials_lock:
-            user_id = str((await self.web.get_session_identity(force=force))['user_id'])
-            if getattr(self.settings, 'pixiv_worker_count', 0) and user_id != self.settings.pixiv_worker_pool_expected_user_id.strip():
-                raise _AccountMismatchError('Pixiv pool Web account identity mismatch')
-            return int(user_id)
+            return int((await self.web.get_session_identity(force=force))['user_id'])
 
     async def ensure_series_followed(self, series_type: str, series_id: int, *,
                                      expected_user_id: str | int | None = None) -> bool:

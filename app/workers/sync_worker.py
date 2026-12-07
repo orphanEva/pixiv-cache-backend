@@ -12,9 +12,6 @@ from sqlalchemy import or_, select
 
 from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
-from app.workers.pool import consumer_name, heartbeat_key, verify_worker_identity
-from app.workers.async_pool import active_account_matches, run_consumer_pool, slot_consumer, slot_heartbeat
-from app.core.pixiv_rate_limit import PixivRateLimiter
 from app.core.errors import ArchiveMaintenanceError
 from app.core.logging import configure_logging, job_id_ctx, source_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
@@ -32,17 +29,13 @@ logger = logging.getLogger(__name__)
 
 
 class SyncWorker:
-    def __init__(self, slot: int = 0) -> None:
+    def __init__(self) -> None:
         self.settings = get_settings()
         self.redis = get_redis()
         self.queue = SyncJobQueue(self.redis)
         self.client = PixivPyClient()
         self.stop_event = asyncio.Event()
-        self.slot = slot
-        self.consumer = slot_consumer(consumer_name(self.settings, socket.gethostname(), os.getpid()), slot)
-        self.circuit = PixivRateLimiter(self.redis)
-        self.pool_index = getattr(self.settings, "pixiv_pool_worker_index", 0)
-        self.pool_ready = not (self.pool_index or self.slot)
+        self.consumer = f"{socket.gethostname()}-{os.getpid()}"
         self._heartbeat_task: asyncio.Task | None = None
         self._last_schedule = 0.0
         self._last_account_migration = 0.0
@@ -62,49 +55,16 @@ class SyncWorker:
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
-                if not await self.circuit.wait_for_consumer(self.stop_event):
-                    break
-                if getattr(self.settings, 'pixiv_worker_count', 0):
-                    try:
-                        async with SessionLocal() as session:
-                            self.pool_ready = await verify_worker_identity(
-                                self.settings, self.client, session, require_active=bool(self.pool_index))
-                    except Exception as exc:
-                        self.pool_ready = False
-                        logger.warning("pool_worker_auth_wait", extra={"error_type": type(exc).__name__, "consumer": self.consumer})
-                    if not self.pool_ready:
-                        try:
-                            await asyncio.wait_for(self.stop_event.wait(), timeout=30)
-                        except asyncio.TimeoutError:
-                            pass
-                        continue
-                if not self.pool_index and not self.slot:
-                    await self._migrate_account_if_needed()
-                if self.slot and not self.pool_index:
-                    try:
-                        async with SessionLocal() as session:
-                            self.pool_ready = await active_account_matches(self.settings, self.client, session)
-                    except Exception as exc:
-                        self.pool_ready = False
-                        logger.warning('consumer_auth_wait', extra={'consumer': self.consumer, 'error_type': type(exc).__name__})
-                    if not self.pool_ready:
-                        try:
-                            await asyncio.wait_for(self.stop_event.wait(), timeout=10)
-                        except asyncio.TimeoutError:
-                            pass
-                        continue
+                await self._migrate_account_if_needed()
                 if self._account_superseded:
                     await asyncio.sleep(2)
                     continue
-                if not self.pool_index and not self.slot:
-                    try:
-                        await self._schedule_due_if_needed()
-                    except ArchiveMaintenanceError:
-                        await asyncio.sleep(2)
-                        continue
-                    await self._schedule_remote_rechecks()
-                if not await self.circuit.wait_for_consumer(self.stop_event):
-                    break
+                try:
+                    await self._schedule_due_if_needed()
+                except ArchiveMaintenanceError:
+                    await asyncio.sleep(2)
+                    continue
+                await self._schedule_remote_rechecks()
                 item = await self.queue.read_one(
                     self.consumer,
                     block_ms=self.settings.sync_worker_block_ms,
@@ -291,8 +251,8 @@ class SyncWorker:
         interval = max(2, self.settings.sync_worker_heartbeat_ttl_seconds // 3)
         while True:
             await self.redis.set(
-                slot_heartbeat(heartbeat_key(self.settings.sync_worker_heartbeat_key, self.pool_index), self.slot),
-                self.consumer if self.pool_ready else 'waiting_auth',
+                self.settings.sync_worker_heartbeat_key,
+                self.consumer,
                 ex=self.settings.sync_worker_heartbeat_ttl_seconds,
             )
             await asyncio.sleep(interval)
@@ -303,22 +263,15 @@ class SyncWorker:
 
 async def main() -> None:
     configure_logging()
-    settings = get_settings()
-    count = 1 if settings.pixiv_pool_worker_index else settings.pixiv_sync_concurrency
-    if count > 1 and settings.pixiv_request_interval_seconds <= 0:
-        raise ValueError("Concurrent consumers require positive request pacing")
-    workers = [SyncWorker(slot=i) for i in range(count)]
-    def stop_all():
-        for worker in workers:
-            worker.stop()
+    worker = SyncWorker()
     loop = asyncio.get_running_loop()
     for name in (signal.SIGTERM, signal.SIGINT):
         try:
-            loop.add_signal_handler(name, stop_all)
+            loop.add_signal_handler(name, worker.stop)
         except NotImplementedError:
             pass
     try:
-        await run_consumer_pool(workers)
+        await worker.run()
     finally:
         await close_redis()
         await engine.dispose()

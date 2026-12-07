@@ -12,7 +12,7 @@ import httpx
 from app.core.config import get_settings
 from app.core.errors import (PixivAuthError, PixivNotFoundError, PixivRemoteError,
                              PixivRestrictedError, PixivUnavailableError)
-from app.core.pixiv_rate_limit import PixivRateLimiter, response_is_rate_limit, response_is_challenge
+from app.core.pixiv_rate_limit import PixivRateLimiter, response_is_rate_limit
 
 
 @dataclass(slots=True)
@@ -146,9 +146,6 @@ class PixivWebClient:
                 response = await client.request(method, path, json=payload)
         except httpx.RequestError:
             raise PixivUnavailableError('Pixiv Web request failed') from None
-        if response_is_challenge(response):
-            await self.rate_limiter.pause("challenge")
-            raise PixivUnavailableError("Pixiv verification challenge; operator review required")
         if response_is_rate_limit(response):
             await self.rate_limiter.penalize(response.headers.get('Retry-After'))
             raise PixivUnavailableError('Pixiv Web rate limit reached')
@@ -280,9 +277,6 @@ class PixivWebClient:
             transport=self._transport,
         ) as client:
             response = await client.get(path)
-            if response_is_challenge(response):
-                await self.rate_limiter.pause("challenge")
-                raise PixivUnavailableError("Pixiv verification challenge; operator review required")
             if response_is_rate_limit(response):
                 await self.rate_limiter.penalize(response.headers.get("Retry-After"))
                 raise PixivUnavailableError("Pixiv Web rate limit reached")

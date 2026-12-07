@@ -16,7 +16,7 @@ import httpx
 from app.core.config import get_settings
 from app.core.errors import ArchiveMaintenanceError, ArchiveStorageError, PixivUnavailableError
 from app.core.maintenance import get_current_writer, require_writer_alive
-from app.core.pixiv_rate_limit import PixivRateLimiter, response_is_challenge
+from app.core.pixiv_rate_limit import PixivRateLimiter
 from app.models.work import WorkType
 from app.schemas.pixiv import RemoteSnapshot, UgoiraFrame
 
@@ -498,9 +498,6 @@ class LocalStorage:
         await self.rate_limiter.wait()
 
     async def _download_response(self, response: httpx.Response) -> None:
-        if response_is_challenge(response):
-            await self.rate_limiter.pause('challenge')
-            raise PixivUnavailableError('Pixiv verification challenge; operator review required')
         if response.status_code == 429:
             await self.rate_limiter.penalize(response.headers.get("Retry-After"))
 

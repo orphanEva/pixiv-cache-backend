@@ -143,10 +143,7 @@ class CacheService:
                 await self._mark_remote_status(work, WorkStatus.RESTRICTED, str(exc))
                 raise
             except PixivAuthError as exc:
-                # An auxiliary session can expire independently of the primary.
-                # Its failure is not evidence that the whole library lost access.
-                if not (getattr(self.settings, 'pixiv_pool_worker_index', 0) or getattr(self, 'auxiliary_auth', False)):
-                    await self._mark_remote_status(work, WorkStatus.AUTH_REQUIRED, str(exc))
+                await self._mark_remote_status(work, WorkStatus.AUTH_REQUIRED, str(exc))
                 raise
             except PixivUnavailableError as exc:
                 await self._mark_remote_status(work, WorkStatus.UNAVAILABLE, str(exc))
