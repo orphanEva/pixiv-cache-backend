@@ -58,10 +58,11 @@ class SyncWorker:
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
-                if self.pool_index:
+                if getattr(self.settings, 'pixiv_worker_count', 0):
                     try:
                         async with SessionLocal() as session:
-                            self.pool_ready = await verify_worker_identity(self.settings, self.client, session)
+                            self.pool_ready = await verify_worker_identity(
+                                self.settings, self.client, session, require_active=bool(self.pool_index))
                     except Exception as exc:
                         self.pool_ready = False
                         logger.warning("pool_worker_auth_wait", extra={"error_type": type(exc).__name__, "consumer": self.consumer})

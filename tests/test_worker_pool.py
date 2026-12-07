@@ -70,3 +70,5 @@ async def test_identity_checks_primary_and_web_before_claiming():
     client.get_account_identity.return_value = {"app_user_id":"123","web_user_id":"123"}
     result.scalar_one_or_none = lambda: None
     assert not await verify_worker_identity(config(),client,session)
+
+    assert await verify_worker_identity(config(),client,session,require_active=False)

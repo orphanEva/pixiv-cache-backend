@@ -1,6 +1,7 @@
 """Run all persistent backend services in one Linux container.
 
-An unexpected child exit terminates the stack, so Docker can restart it.
+An unexpected primary service exit terminates the stack. Optional pool
+workers restart independently.
 SIGTERM is forwarded for a graceful worker shutdown. MCP is stdio and is
 started on demand by the client via docker compose exec -T.
 """
@@ -103,6 +104,11 @@ def main() -> int:
                 process = children.get(name)
                 if process is not None and process.poll() is not None:
                     logger.warning("pool_worker_exited", extra={"service": name, "returncode": process.returncode})
+                    # Clean up any surviving helper in this worker process group.
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     del children[name]
                     retry_at[name] = time.monotonic() + 15
                     process = None

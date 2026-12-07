@@ -14,7 +14,7 @@ from app.core.config import get_settings
 from app.workers.pool import consumer_name, heartbeat_key, verify_worker_identity
 from app.core.logging import configure_logging, job_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
-from app.core.errors import PixivUnavailableError, is_retryable_archive_error
+from app.core.errors import PixivAuthError, PixivUnavailableError, is_retryable_archive_error
 from app.core.redis_client import close_redis, get_redis
 from app.core.schema_version import ensure_schema_version
 from app.db.session import SessionLocal, engine
@@ -53,10 +53,11 @@ class ArchiveWorker:
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
-                if self.pool_index:
+                if getattr(self.settings, 'pixiv_worker_count', 0):
                     try:
                         async with SessionLocal() as session:
-                            self.pool_ready = await verify_worker_identity(self.settings, self.client, session)
+                            self.pool_ready = await verify_worker_identity(
+                                self.settings, self.client, session, require_active=bool(self.pool_index))
                     except Exception as exc:
                         self.pool_ready = False
                         logger.warning("pool_worker_auth_wait", extra={"error_type": type(exc).__name__, "consumer": self.consumer})
@@ -147,7 +148,10 @@ class ArchiveWorker:
                         "duration_ms": round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
         except Exception as exc:
-            retryable = is_retryable_archive_error(exc)
+            pool_auth_failure = bool(self.pool_index and isinstance(exc, PixivAuthError))
+            if pool_auth_failure:
+                self.pool_ready = False
+            retryable = pool_auth_failure or is_retryable_archive_error(exc)
             attempts = int(job.get("attempts") or 0)
             if retryable and attempts < self.settings.archive_job_max_attempts:
                 delay = self.queue.retry_delay_seconds(attempts)

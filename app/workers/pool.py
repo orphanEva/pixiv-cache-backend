@@ -6,7 +6,6 @@ agree. All workers retain the existing primary credential rate-limit bucket.
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Mapping
@@ -75,7 +74,7 @@ def heartbeat_key(base: str, index: int) -> str:
     return f"{base}:pool:{index}" if index else base
 
 
-async def verify_worker_identity(settings, client, session) -> bool:
+async def verify_worker_identity(settings, client, session, *, require_active=True) -> bool:
     expected = settings.pixiv_worker_pool_expected_user_id.strip()
     if not expected:
         return False
@@ -85,7 +84,7 @@ async def verify_worker_identity(settings, client, session) -> bool:
     web_id = identity.get("web_user_id")
     if settings.pixiv_cookie and str(web_id) != expected:
         return False
-    if settings.account_migration_enabled:
+    if require_active and settings.account_migration_enabled:
         active = (await session.execute(select(AccountMigrationState.active_user_id)
                          .where(AccountMigrationState.id == 1))).scalar_one_or_none()
         if str(active) != expected:

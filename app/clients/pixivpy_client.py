@@ -413,7 +413,10 @@ class PixivPyClient(PixivClient):
 
     async def get_authenticated_web_user_id(self, *, force: bool = False) -> int:
         async with self._credentials_lock:
-            return int((await self.web.get_session_identity(force=force))['user_id'])
+            user_id = str((await self.web.get_session_identity(force=force))['user_id'])
+            if getattr(self.settings, 'pixiv_worker_count', 0) and user_id != self.settings.pixiv_worker_pool_expected_user_id.strip():
+                raise _AccountMismatchError('Pixiv pool Web account identity mismatch')
+            return int(user_id)
 
     async def ensure_series_followed(self, series_type: str, series_id: int, *,
                                      expected_user_id: str | int | None = None) -> bool:
