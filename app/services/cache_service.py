@@ -52,7 +52,7 @@ class CacheService:
         self.session = session
         self.client = client
         self.storage = LocalStorage()
-        self.public_only = bool(getattr(client, 'public_only', False))
+        self.public_only = getattr(client, 'public_only', False) is True
         if self.public_only:
             self.storage.rate_limiter = client.rate_limiter
         self.settings = get_settings()

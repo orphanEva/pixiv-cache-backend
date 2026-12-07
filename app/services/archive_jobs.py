@@ -10,6 +10,7 @@ from typing import Any, Iterable
 from redis.exceptions import ResponseError
 
 from app.core.config import get_settings
+from app.core.logging import redact
 from app.models.work import WorkType
 
 
@@ -406,7 +407,7 @@ return 1
                     "status": "retry_wait",
                     "retry_at": retry_at,
                     "error_type": exc.__class__.__name__,
-                    "error": str(exc)[:1000],
+                    "error": redact(str(exc))[:1000],
                     "finished_at": "",
                     "dead_reason": "",
                 },
@@ -503,7 +504,7 @@ return 1
         if job is None:
             return
         finished = utc_iso()
-        error_text = str(exc)[:1000]
+        error_text = redact(str(exc))[:1000]
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(
                 self.status_key(job_id),
@@ -545,7 +546,7 @@ return 1
                 "finished_at": utc_iso(),
                 "retry_at": "",
                 "error_type": exc.__class__.__name__,
-                "error": str(exc)[:1000],
+                "error": redact(str(exc))[:1000],
                 "dead_reason": "",
                 "result": "",
             },

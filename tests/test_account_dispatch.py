@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from app.clients.account_client_pool import profiles, require_public_work
-from app.core.errors import PrimaryArchiveRequired
+from app.core.errors import PrimaryArchiveRequired, PixivRestrictedError
 from app.models.work import SyncSourceType, SyncRestrict
 from app.workers.account_dispatch import public_sources
 import pytest
@@ -17,9 +17,11 @@ def test_profiles_and_public_guard():
     with pytest.raises(ValueError):
         profiles(settings,{**env,'PIXIV_ACCOUNT_1_USER_ID':'1'})
     require_public_work({'restrict':0,'visible':True})
-    for detail in ({},{'visible':True},{'restrict':1,'visible':True},{'restrict':0,'visible':False}):
+    for detail in ({},{'visible':True},{'restrict':1,'visible':True}):
         with pytest.raises(PrimaryArchiveRequired):
             require_public_work(detail)
+    with pytest.raises(PixivRestrictedError):
+        require_public_work({'restrict':0,'visible':False})
 
 
 def test_public_source_scope():
@@ -55,3 +57,29 @@ async def test_account_local_keys_share_remote_cooldown(monkeypatch):
         assert (await b.status())['state']=='cooldown'
     finally:
         await redis.aclose()
+
+
+def test_dispatcher_keeps_primary_only_jobs_on_primary():
+    from app.workers.account_dispatch import AccountDispatcher
+    dispatch = AccountDispatcher.__new__(AccountDispatcher)
+    dispatch.states = {0:'ready',1:'ready',2:'auth_failed'}
+    dispatch.tasks = {}
+    dispatch.last = 0
+    assert dispatch.available(True) == 1
+    assert dispatch.available(False) == 0
+    dispatch.tasks[0] = object()
+    assert dispatch.available(False) is None
+    assert dispatch.available(True) == 1
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_public_guard_precedes_novel_text():
+    from unittest.mock import AsyncMock
+    from app.clients.pixivpy_client import PixivPyClient
+    client = PixivPyClient.__new__(PixivPyClient)
+    client.public_only = True
+    client.api = SimpleNamespace(novel_detail=object(), novel_text=object())
+    client._call = AsyncMock(return_value={'novel':{'restrict':1,'visible':True}})
+    with pytest.raises(PrimaryArchiveRequired):
+        await client.get_novel_snapshot(42)
+    client._call.assert_awaited_once_with(client.api.novel_detail,42)

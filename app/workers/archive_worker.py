@@ -93,7 +93,8 @@ class ArchiveWorker:
             return
 
         account_label = f'account-{account_index}' if account_index else 'primary'
-        await self.redis.hset(self.queue.status_key(job_id),'execution_account',account_label)
+        if account_index or getattr(self.settings, 'pixiv_account_count', 0):
+            await self.redis.hset(self.queue.status_key(job_id),'execution_account',account_label)
         job_token = job_id_ctx.set(job_id)
         started = time.monotonic()
         logger.info(

@@ -285,6 +285,8 @@ async def archive_account_pool():
     from app.workers.account_dispatch import heartbeat_key
     settings = get_settings()
     values = await get_redis().mget([heartbeat_key(settings,i) for i in range(settings.pixiv_account_count+1)])
+    if not settings.pixiv_account_count:
+        values = ['ready' if await get_redis().get(settings.archive_worker_heartbeat_key) else None]
     return {"count": settings.pixiv_account_count, "accounts":[
         {"index":i,"state":v or "offline"} for i,v in enumerate(values)]}
 

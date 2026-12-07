@@ -104,7 +104,7 @@ class PixivRateLimiter:
                                        else getattr(settings, 'pixiv_request_interval_seconds', 2.0)))
         self.cooldown = max(0.0, float(cooldown_seconds if cooldown_seconds is not None
                                        else getattr(settings, 'pixiv_rate_limit_cooldown_seconds', 300.0)))
-        identity = credential or settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous'
+        identity = (credential or settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous').strip()
         digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()
         prefix = getattr(settings, 'pixiv_rate_limit_prefix', 'pixiv:rate')
         # Hash tag also keeps the two keys in one Redis Cluster slot.
@@ -115,7 +115,7 @@ class PixivRateLimiter:
             if not re.fullmatch(r'[1-9][0-9]*', account_id):
                 raise ValueError('Invalid account ID')
             # Same Redis hash slot as the original primary request bucket.
-            primary = settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous'
+            primary = (settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous').strip()
             primary_digest = hashlib.sha256(primary.encode('utf-8')).hexdigest()
             self.global_key = f'{prefix}:{{{primary_digest}}}'
             self.key = self.global_key + ':account:' + account_id
@@ -162,11 +162,17 @@ class PixivRateLimiter:
     async def pause(self, reason="operator_pause") -> None:
         if reason not in {"operator_pause", "challenge"}:
             raise ValueError("Unknown pause reason")
-        await self._redis().set(self.global_key + ':manual_pause', reason)
+        try:
+            await self._redis().set(self.global_key + ':manual_pause', reason)
+        except Exception:
+            raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
 
     async def resume(self) -> None:
         # A manual resume never clears a server-directed cooldown.
-        await self._redis().delete(self.global_key + ':manual_pause')
+        try:
+            await self._redis().delete(self.global_key + ':manual_pause')
+        except Exception:
+            raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
 
     async def status(self) -> dict:
         try:

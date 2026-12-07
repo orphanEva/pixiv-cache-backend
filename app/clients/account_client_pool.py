@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from app.core.errors import PrimaryArchiveRequired
+from app.core.errors import PrimaryArchiveRequired, PixivRestrictedError
 from app.core.pixiv_rate_limit import PixivRateLimiter
 
 
@@ -50,6 +50,8 @@ def profiles(settings, env: Mapping[str, str]) -> list[AccountProfile]:
 
 
 def require_public_work(detail) -> None:
+    if isinstance(detail, dict) and detail.get('visible') is False:
+        raise PixivRestrictedError('Auxiliary account cannot access this work')
     # No inference from account-relative visibility alone. Missing fields fail closed.
     if not isinstance(detail, dict) or type(detail.get('restrict')) is not int or detail['restrict'] != 0 or detail.get('visible') is not True:
         raise PrimaryArchiveRequired('Work is not explicitly confirmed public')
