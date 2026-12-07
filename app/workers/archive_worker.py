@@ -42,7 +42,7 @@ class ArchiveWorker:
         self.consumer = slot_consumer(consumer_name(self.settings, socket.gethostname(), os.getpid()), slot)
         self.circuit = PixivRateLimiter(self.redis)
         self.pool_index = getattr(self.settings, "pixiv_pool_worker_index", 0)
-        self.pool_ready = not self.pool_index
+        self.pool_ready = not (self.pool_index or self.slot)
         self._heartbeat_task: asyncio.Task | None = None
 
     async def run(self) -> None:
@@ -70,6 +70,19 @@ class ArchiveWorker:
                     if not self.pool_ready:
                         try:
                             await asyncio.wait_for(self.stop_event.wait(), timeout=30)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                if self.slot and not self.pool_index:
+                    try:
+                        async with SessionLocal() as session:
+                            self.pool_ready = await active_account_matches(self.settings, self.client, session)
+                    except Exception as exc:
+                        self.pool_ready = False
+                        logger.warning('consumer_auth_wait', extra={'consumer': self.consumer, 'error_type': type(exc).__name__})
+                    if not self.pool_ready:
+                        try:
+                            await asyncio.wait_for(self.stop_event.wait(), timeout=10)
                         except asyncio.TimeoutError:
                             pass
                         continue

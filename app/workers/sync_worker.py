@@ -42,7 +42,7 @@ class SyncWorker:
         self.consumer = slot_consumer(consumer_name(self.settings, socket.gethostname(), os.getpid()), slot)
         self.circuit = PixivRateLimiter(self.redis)
         self.pool_index = getattr(self.settings, "pixiv_pool_worker_index", 0)
-        self.pool_ready = not self.pool_index
+        self.pool_ready = not (self.pool_index or self.slot)
         self._heartbeat_task: asyncio.Task | None = None
         self._last_schedule = 0.0
         self._last_account_migration = 0.0

@@ -34,7 +34,7 @@ def rate_limit_payload(payload) -> bool:
 
 
 def response_is_challenge(response) -> bool:
-    return str(response.headers.get("cf-mitigated", "")).strip().lower() == "challenge"
+    return str((getattr(response, "headers", None) or {}).get("cf-mitigated", "")).strip().lower() == "challenge"
 
 
 def response_is_rate_limit(response) -> bool:
@@ -172,6 +172,9 @@ class PixivRateLimiter:
             raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
 
     async def wait_for_consumer(self, stop_event: asyncio.Event) -> bool:
+        # Zero pacing is reserved for offline test environments.
+        if self.interval <= 0:
+            return not stop_event.is_set()
         while not stop_event.is_set():
             if (await self.status())["state"] == "ready":
                 return True
