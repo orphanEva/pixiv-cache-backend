@@ -124,6 +124,39 @@ return 1
         """Consume the restart flag after the old database checkpoint was cleared."""
         await self.redis.hset(self.status_key(job_id), "restart_scan", "0")
 
+    async def defer_auth(self, job_id: str, stream_id: str) -> None:
+        """Requeue without charging an attempt; workers wait at the auth gate."""
+        job = await self.get(job_id)
+        if not job:
+            await self.ack(stream_id)
+            return
+        # Keep source/full/restart_scan/rerun_full fields intact.
+        script = """
+if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
+local owner = redis.call('GET', KEYS[2])
+if owner and owner ~= ARGV[1] then
+  -- Do not overwrite the dedupe lock of a newer job.
+  redis.call('HSET', KEYS[1], 'status', 'failed', 'error_type', 'SupersededJob', 'error', '')
+  redis.call('XACK', KEYS[3], ARGV[5], ARGV[2])
+  redis.call('XDEL', KEYS[3], ARGV[2])
+  return 0
+end
+redis.call('HINCRBY', KEYS[1], 'attempts', -1)
+redis.call('HSET', KEYS[1], 'status', 'queued', 'started_at', '', 'finished_at', '',
+  'error_type', 'PixivAuthenticationUnavailableError', 'error', '')
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[4])
+redis.call('XADD', KEYS[3], '*', 'job_id', ARGV[1])
+redis.call('XACK', KEYS[3], ARGV[5], ARGV[2])
+redis.call('XDEL', KEYS[3], ARGV[2])
+return 1
+"""
+        await self.redis.eval(
+            script, 3, self.status_key(job_id), self.dedupe_key(job['source_id']), self.stream,
+            job_id, stream_id, self.settings.sync_job_status_ttl_seconds,
+            self.settings.sync_job_dedupe_ttl_seconds, self.group,
+        )
+
     async def mark_failed(self, job_id: str, exc: Exception) -> bool:
         return await self._finish(job_id, status="failed", exc=exc)
 

@@ -388,6 +388,9 @@ return 1
         *,
         delay_seconds: int,
         primary_only: bool = False,
+        refund_attempt: bool = False,
+        required_account: int | None = None,
+        required_user_id: str | None = None,
     ) -> None:
         """把失败任务放入延迟重试集合，并原子 ACK 当前 Stream 消息。"""
         retry_epoch = time.time() + max(1, int(delay_seconds))
@@ -422,6 +425,11 @@ return 1
             )
             if primary_only:
                 pipe.hset(self.status_key(job_id), 'primary_only', '1')
+                pipe.hdel(self.status_key(job_id), 'required_account', 'required_user_id')
+            if required_account is not None:
+                pipe.hset(self.status_key(job_id), 'required_account', str(required_account))
+                pipe.hset(self.status_key(job_id), 'required_user_id', required_user_id or '')
+            if primary_only or refund_attempt:
                 pipe.hincrby(self.status_key(job_id), 'attempts', -1)
             pipe.expire(dedupe, self.settings.archive_job_dedupe_ttl_seconds)
             pipe.zadd(self.retry_zset, {job_id: retry_epoch})

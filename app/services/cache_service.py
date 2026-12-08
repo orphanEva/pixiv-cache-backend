@@ -19,7 +19,7 @@ from app.core.security import cache_read_allowed
 from app.core.redis_lock import RenewingRedisLock
 from app.core.maintenance import require_writes_allowed
 from app.core.errors import (
-    PixivAuthError, PixivNotFoundError, PixivRemoteError,
+    PixivAuthError, PixivAuthenticationUnavailableError, PixivAuthenticationError, PixivNotFoundError, PixivRemoteError,
     PixivRestrictedError, PixivUnavailableError, PrimaryArchiveRequired,
 )
 from app.models.work import (
@@ -150,6 +150,9 @@ class CacheService:
                 raise
             except PixivRestrictedError as exc:
                 await self._mark_remote_status(work, WorkStatus.RESTRICTED, str(exc))
+                raise
+            except (PixivAuthenticationUnavailableError, PixivAuthenticationError):
+                # Account infrastructure failure says nothing about this work.
                 raise
             except PixivAuthError as exc:
                 await self._mark_remote_status(work, WorkStatus.AUTH_REQUIRED, str(exc))

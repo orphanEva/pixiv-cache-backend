@@ -47,7 +47,7 @@ class JsonFormatter(logging.Formatter):
             "discovered", "created_subscriptions", "complete", "skipped_fresh",
             "next_run_at", "daily_limit", "retry_in_seconds", "dead_reason",
             "reason", "full", "archive_jobs", "related_authors", "returncode",
-            "service", "schema_version", "phase", "version_no", "source_ids", "execution_account",
+            "service", "schema_version", "phase", "version_no", "source_ids", "execution_account", "http_status",
         ):
             value = getattr(record, key, None)
             if value is not None:

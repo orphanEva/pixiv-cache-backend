@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     pixiv_primary_user_id: str = ""
     pixiv_request_interval_seconds: float = Field(default=2.0, ge=0)
     pixiv_rate_limit_cooldown_seconds: float = Field(default=300, ge=1)
+    # Shared pacing defaults to the original request interval (backwards compatible).
+    pixiv_global_request_interval_seconds: float | None = Field(default=None, gt=0)
+    pixiv_auth_failure_cooldown_seconds: float = Field(default=300, ge=1)
     pixiv_rate_limit_prefix: str = "pixiv:rate"
     pixiv_auto_bookmark_on_api_download: bool = True
     pixiv_auto_bookmark_restrict: Literal["private", "public"] = "private"
