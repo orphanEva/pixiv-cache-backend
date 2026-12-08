@@ -265,3 +265,22 @@ async def test_interrupted_pending_is_reclaimed_not_implicitly_successful(queue,
     assert await queue.redis.zscore(queue.status_index_key("succeeded"), recovered_id) is not None
     await queue.ack(recovered_message)
     assert await queue.redis.xlen(queue.priority_stream) == 0
+
+
+@pytest.mark.asyncio
+async def test_offline_audit_recovers_missing_priority_message_without_marking_success(queue):
+    from scripts.audit_archive_queue import audit
+    live = await queue.enqueue(WorkType.NOVEL, 7721)
+    stranded = await queue.enqueue(WorkType.NOVEL, 7722, priority="manual")
+    entries = await queue.redis.xrange(queue.priority_stream)
+    await queue.redis.xdel(queue.priority_stream, entries[0][0])
+    report = await audit(queue)
+    assert report["missing_stream_count"] == 1
+    assert report["missing_stream_examples"][0]["job_id"] == stranded["job_id"]
+    assert report["requeued_existing_jobs"] == 0
+    repaired = await audit(queue, repair=True)
+    assert repaired["requeued_existing_jobs"] == 1
+    assert (await queue.get(stranded["job_id"]))["status"] == "queued"
+    assert (await audit(queue))["missing_stream_count"] == 0
+    assert await queue.redis.xlen(queue.stream) == 1
+    assert await queue.redis.xlen(queue.priority_stream) == 1
