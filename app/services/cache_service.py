@@ -32,6 +32,7 @@ from app.schemas.pixiv import (
 )
 from app.storage.local_storage import LocalStorage
 from app.services.resource_status import ResourceLedger, ResourceCooldown, scope_for
+from app.services.archive_activity import record_archive
 
 logger = logging.getLogger(__name__)
 ILLUSTRATION_TYPES = (WorkType.ILLUST, WorkType.MANGA, WorkType.UGOIRA)
@@ -381,9 +382,12 @@ class CacheService:
                 if ledger:
                     await ledger.recovered(work_kind, work_id, scope_for(self.client), archived=True)
                 lock.ensure_alive()
+                history_id = int(version.id)
                 commit_started = True
                 await self.session.commit()
                 committed = True
+                await record_archive(self.redis, history_id=history_id,
+                    kind=snapshot.work_type.value, version_no=new_no, assets=assets)
             except asyncio.CancelledError:
                 # Cancellation during COMMIT can leave its outcome uncertain.
                 # Preserve materialized files; the next locked attempt checks DB

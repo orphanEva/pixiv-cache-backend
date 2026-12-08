@@ -11,6 +11,7 @@ from app.core.maintenance import MaintenanceWriter, require_writer_alive
 from app.core.redis_lock import RenewingRedisLock
 from app.models.work import CurrentFile, PixivAsset, PixivVersion, PixivWork, WorkType, work_identity
 from app.storage.local_storage import LocalStorage
+from app.services.archive_activity import record_preview
 
 
 class UgoiraPreviewService:
@@ -110,6 +111,8 @@ class UgoiraPreviewService:
                             setattr(current, key, value)
                 await before_publish()
                 await self.session.commit()
+                if not existing:
+                    await record_preview(self.redis, size_bytes=asset_data["size_bytes"])
                 if progress:
                     await progress("complete")
                 return {

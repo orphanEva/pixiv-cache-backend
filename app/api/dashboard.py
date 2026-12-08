@@ -435,3 +435,10 @@ async def resource_status_recheck(body: ResourceRecheckRequest, session: AsyncSe
     row.last_queued_at = utcnow()
     await session.commit()
     return {"job_id": result["job_id"], "queued": True}
+
+
+@router.get("/api/dashboard/archive-activity")
+async def archive_activity():
+    """Read lightweight rolling metrics without scanning archive queues or MySQL."""
+    from app.services.archive_activity import activity_snapshot
+    return await activity_snapshot(get_redis())
