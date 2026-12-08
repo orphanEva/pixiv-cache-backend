@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 from app.core.config import get_settings
-from app.core.errors import PixivUnavailableError
+from app.core.errors import PixivUnavailableError, PixivAuthenticationUnavailableError
 
 
 def rate_limit_payload(payload) -> bool:
@@ -97,13 +97,16 @@ def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> fl
 class PixivRateLimiter:
     def __init__(self, redis_client=None, *, credential: str | None = None,
                  interval_seconds: float | None = None,
-                 cooldown_seconds: float | None = None, account_id: str | None = None) -> None:
+                 cooldown_seconds: float | None = None, account_id: str | None = None,
+                 auth_cooldown_seconds: float | None = None) -> None:
         settings = get_settings()
         self.redis = redis_client
         self.interval = max(0.0, float(interval_seconds if interval_seconds is not None
                                        else getattr(settings, 'pixiv_request_interval_seconds', 2.0)))
         self.cooldown = max(0.0, float(cooldown_seconds if cooldown_seconds is not None
                                        else getattr(settings, 'pixiv_rate_limit_cooldown_seconds', 300.0)))
+        self.auth_cooldown = float(auth_cooldown_seconds if auth_cooldown_seconds is not None
+                                   else getattr(settings, 'pixiv_auth_failure_cooldown_seconds', 300))
         identity = (credential or settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous').strip()
         digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()
         prefix = getattr(settings, 'pixiv_rate_limit_prefix', 'pixiv:rate')
@@ -111,6 +114,12 @@ class PixivRateLimiter:
         self.key = f'{prefix}:{{{digest}}}'
         self.global_key = self.key
         self.global_interval = self.interval
+        primary = (settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous').strip()
+        configured_global = getattr(settings, 'pixiv_global_request_interval_seconds', None)
+        if account_id is None and identity == primary and interval_seconds is None and configured_global is not None:
+            # Keep the legacy aggregate Redis bucket so existing upstream pauses survive.
+            self.global_interval = float(configured_global)
+            self.key = self.global_key + ':primary'
         if account_id is not None:
             if not re.fullmatch(r'[1-9][0-9]*', account_id):
                 raise ValueError('Invalid account ID')
@@ -119,7 +128,7 @@ class PixivRateLimiter:
             primary_digest = hashlib.sha256(primary.encode('utf-8')).hexdigest()
             self.global_key = f'{prefix}:{{{primary_digest}}}'
             self.key = self.global_key + ':account:' + account_id
-            self.global_interval = float(settings.pixiv_request_interval_seconds)
+            self.global_interval = float(configured_global if configured_global is not None else settings.pixiv_request_interval_seconds)
             if min(self.global_interval, self.interval) <= 0:
                 raise ValueError('Account pool requires positive pacing')
 
@@ -148,6 +157,33 @@ class PixivRateLimiter:
             if delay_ms == 0:
                 return
             await asyncio.sleep(min(delay_ms / 1000, 1.0))
+
+    def auth_key(self) -> str:
+        # Authentication failure is isolated from shared upstream cooldown.
+        # Use the legacy primary bucket for the primary auth gate even when
+        # explicit aggregate pacing splits its request bucket.
+        return (self.global_key if self.key == self.global_key + ':primary' else self.key) + ':auth_failure'
+
+    async def auth_retry_after(self) -> float:
+        if self.interval <= 0:
+            return 0.0  # existing offline-test mode
+        try:
+            return max(0, int(await self._redis().pttl(self.auth_key()))) / 1000
+        except Exception:
+            raise PixivUnavailableError('Pixiv authentication gate unavailable') from None
+
+    async def check_auth_cooldown(self) -> None:
+        if await self.auth_retry_after() > 0:
+            raise PixivAuthenticationUnavailableError('Pixiv account authentication cooling down')
+
+    async def mark_auth_failure(self) -> None:
+        if self.interval <= 0:
+            return
+        try:
+            await self._redis().eval(_COOLDOWN, 1, self.auth_key(),
+                                     max(1, math.ceil(self.auth_cooldown * 1000)))
+        except Exception:
+            raise PixivUnavailableError('Pixiv authentication gate unavailable') from None
 
     async def penalize(self, retry_after: str | None = None) -> None:
         if self.interval <= 0:

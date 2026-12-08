@@ -13,7 +13,7 @@ from sqlalchemy import or_, select
 from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
 from app.core.pixiv_rate_limit import PixivRateLimiter
-from app.core.errors import ArchiveMaintenanceError
+from app.core.errors import ArchiveMaintenanceError, PixivAuthError, PixivAuthenticationUnavailableError
 from app.core.logging import configure_logging, job_id_ctx, source_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
 from app.core.redis_client import close_redis, get_redis
@@ -59,6 +59,9 @@ class SyncWorker:
                     continue
                 if not await self.circuit.wait_for_consumer(self.stop_event):
                     break
+                if not await self.client.worker_auth_ready():
+                    await asyncio.sleep(2)
+                    continue
                 await self._migrate_account_if_needed()
                 if self._account_superseded:
                     await asyncio.sleep(2)
@@ -71,6 +74,9 @@ class SyncWorker:
                 await self._schedule_remote_rechecks()
                 if not await self.circuit.wait_for_consumer(self.stop_event):
                     break
+                if not await self.client.worker_auth_ready():
+                    await asyncio.sleep(2)
+                    continue
                 item = await self.queue.read_one(
                     self.consumer,
                     block_ms=self.settings.sync_worker_block_ms,
@@ -218,6 +224,10 @@ class SyncWorker:
                        "duration_ms": round((time.monotonic()-started)*1000, 2),
                        **{key: result[key] for key in ("source_type", "complete", "pages", "discovered", "archive_jobs", "related_authors", "reason") if key in result}},
             )
+        except (PixivAuthenticationUnavailableError, PixivAuthError) as exc:
+            await self.queue.defer_auth(job_id, stream_id)
+            disposition_saved = False  # defer_auth atomically replaces and acknowledges the entry
+            logger.warning('sync_job_auth_deferred', extra={'job_id': job_id, 'error_type': type(exc).__name__})
         except Exception as exc:
             await self.queue.mark_failed(job_id, exc)
             disposition_saved = True

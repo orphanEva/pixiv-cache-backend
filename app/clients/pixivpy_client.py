@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from typing import Any, NoReturn
@@ -21,6 +22,7 @@ from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, resp
 from app.clients.account_client_pool import require_public_work
 from app.core.errors import (
     PixivAuthError,
+    PixivAuthenticationUnavailableError,
     PixivNotFoundError,
     PixivRemoteError,
     PixivRestrictedError,
@@ -28,6 +30,9 @@ from app.core.errors import (
 )
 from app.models.work import WorkType
 from app.schemas.pixiv import DiscoveredWork, DiscoveryPage, RemoteSnapshot
+
+
+logger = logging.getLogger(__name__)
 
 
 class _PixivHTTPError(Exception):
@@ -92,7 +97,7 @@ class PixivPyClient(PixivClient):
         self.settings = get_settings()
         self.api = _StatusAwareAppAPI(timeout=self.settings.download_timeout_seconds)
         self.refresh_token = (self.settings.pixiv_refresh_token if refresh_token is None else refresh_token).strip()
-        self.expected_user_id = expected_user_id
+        self.expected_user_id = expected_user_id if expected_user_id is not None else (getattr(self.settings, 'pixiv_primary_user_id', '').strip() or None)
         self.public_only = public_only
         self._explicit_credentials = refresh_token is not None or cookie is not None
         self._injected_rate_limiter = rate_limiter
@@ -144,20 +149,39 @@ class PixivPyClient(PixivClient):
 
             if not self.refresh_token:
                 raise PixivAuthError("Pixiv App authentication unavailable: configure PIXIV_REFRESH_TOKEN")
+            await self.rate_limiter.check_auth_cooldown()
             try:
-                await self._invoke_api(self.api.auth, refresh_token=self.refresh_token)
+                result = await self._invoke_api(self.api.auth, refresh_token=self.refresh_token)
+                self._raise_for_pixiv_error(result)
+                if not getattr(self.api, 'user_id', None):
+                    raise PixivAuthError('Pixiv authentication did not return an account identity')
             except Exception as exc:
                 response = _exception_response(exc)
-                if isinstance(exc, PixivUnavailableError) or _transport_failure(exc) or (response is not None and
-                        (response.status_code == 429 or response.status_code >= 500)):
-                    raise PixivUnavailableError("Pixiv authentication temporarily unavailable") from None
-                # Never expose upstream auth errors, which can contain secrets.
-                raise PixivAuthError("Pixiv App authentication failed; update PIXIV_REFRESH_TOKEN") from None
+                status = getattr(response, 'status_code', None)
+                # Never log upstream exception text, headers, payload or credentials.
+                logger.warning('pixiv_authentication_failed', extra={
+                    'error_type': type(exc).__name__, 'http_status': status,
+                    'reason': 'transport' if _transport_failure(exc) else 'authentication',
+                })
+                await self.rate_limiter.mark_auth_failure()
+                raise PixivAuthenticationUnavailableError(
+                    'Pixiv authentication temporarily unavailable; check account credentials and connectivity'
+                ) from None
 
             if self.expected_user_id is not None and str(getattr(self.api,'user_id',None)) != self.expected_user_id:
                 self._next_auth_at = 0.0
-                raise _AccountMismatchError('Auxiliary account identity mismatch')
+                await self.rate_limiter.mark_auth_failure()
+                raise PixivAuthenticationUnavailableError('Pixiv configured account identity mismatch')
             self._next_auth_at = time.monotonic() + 45 * 60
+
+    async def worker_auth_ready(self) -> bool:
+        """Probe before consuming tasks, including cooldown shared across processes."""
+        try:
+            await self.rate_limiter.check_auth_cooldown()
+            await self.get_authenticated_user_id()
+            return True
+        except (PixivAuthError, PixivUnavailableError):
+            return False
 
     async def _call(self, func, *args, _expected_user_id=None, **kwargs):
         await self._ensure_auth()
@@ -409,6 +433,7 @@ class PixivPyClient(PixivClient):
             api = _StatusAwareAppAPI(timeout=settings.download_timeout_seconds)
             self.api.requests.close()
             self.settings, self.api, self.web = settings, api, web
+            self.expected_user_id = getattr(settings, 'pixiv_primary_user_id', '').strip() or None
             self.refresh_token, self.rate_limiter = token, limiter
             self._next_auth_at = 0.0
 

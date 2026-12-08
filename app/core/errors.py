@@ -40,6 +40,10 @@ class PixivUnavailableError(PixivRemoteError):
     status_code = 503
 
 
+class PixivAuthenticationUnavailableError(PixivUnavailableError):
+    """An account cannot authenticate; this is not a work-level failure."""
+
+
 class ArchiveStorageError(PixivRemoteError):
     """本地归档存储不可写或剩余空间不足。"""
 

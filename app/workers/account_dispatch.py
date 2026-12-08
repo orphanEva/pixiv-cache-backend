@@ -6,7 +6,7 @@ import logging
 from sqlalchemy import select
 
 from app.clients.account_client_pool import new_client
-from app.core.errors import PixivAuthError
+from app.core.errors import PixivAuthError, PixivAuthenticationUnavailableError
 from app.core.maintenance import maintenance_active
 from app.db.session import SessionLocal
 from app.models.work import PixivWork, SyncSource, SyncSourceType, SyncRestrict, work_identity
@@ -45,7 +45,6 @@ class AccountDispatcher:
         self.clients = {0: worker.client}
         self.clients.update({p.index:new_client(p,worker.redis) for p in profiles})
         self.states = {i:'starting' for i in self.clients}
-        self.states[0] = 'ready'
         self.tasks = {}
         self.last = -1
 
@@ -61,26 +60,39 @@ class AccountDispatcher:
             await asyncio.sleep(max(2,self.worker.settings.archive_worker_heartbeat_ttl_seconds//3))
 
     async def initialize(self):
-        try:
-            main = str(await self.worker.client.get_authenticated_user_id())
-            if main != self.worker.settings.pixiv_primary_user_id.strip():
-                raise PixivAuthError('Primary configured identity mismatch')
-        except Exception:
-            for p in self.profiles:
-                self.states[p.index] = 'auth_failed'
-            logger.warning('account_pool_primary_identity_failed')
-            return
-        for p in self.profiles:
-            if self.worker.stop_event.is_set():
-                return
-            try:
-                identity = await self.clients[p.index].get_account_identity(force=True)
-                if str(identity.get('app_user_id')) != p.user_id or (p.cookie and str(identity.get('web_user_id')) != p.user_id):
-                    raise PixivAuthError('Auxiliary account identity mismatch')
-                self.states[p.index] = 'ready'
-            except Exception as exc:
-                self.states[p.index] = 'auth_failed'
-                logger.warning('archive_account_auth_failed',extra={'execution_account':f'account-{p.index}','error_type':type(exc).__name__})
+        # Each lane verifies its own identity; a broken main credential must not
+        # mark unrelated authorized auxiliary accounts as failed.
+        async def probe(i, client):
+            while not self.worker.stop_event.is_set():
+                if self.states[i] in {'starting', 'auth_cooldown'} and i not in self.tasks:
+                    try:
+                        if await client.worker_auth_ready():
+                            profile = next((p for p in self.profiles if p.index == i), None)
+                            expected = profile.user_id if profile else self.worker.settings.pixiv_primary_user_id.strip()
+                            identity = await client.get_account_identity(force=True) if profile and profile.cookie else {
+                                'app_user_id': await client.get_authenticated_user_id(),
+                            }
+                            if str(identity.get('app_user_id')) != expected or (
+                                profile and profile.cookie and str(identity.get('web_user_id')) != expected
+                            ):
+                                raise PixivAuthError('Configured account identity mismatch')
+                            self.states[i] = 'ready'
+                        else:
+                            self.states[i] = 'auth_cooldown'
+                    except PixivAuthError as exc:
+                        self.states[i] = 'auth_failed'
+                        logger.warning('archive_account_auth_failed', extra={
+                            'execution_account': f'account-{i}', 'error_type': type(exc).__name__})
+                    except Exception as exc:
+                        self.states[i] = 'auth_cooldown'
+                        await client.rate_limiter.mark_auth_failure()
+                        logger.warning('archive_account_probe_failed', extra={
+                            'execution_account': f'account-{i}', 'error_type': type(exc).__name__})
+                try:
+                    await asyncio.wait_for(self.worker.stop_event.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    pass
+        await asyncio.gather(*(probe(i, client) for i, client in self.clients.items()))
 
     def reap(self):
         for i,task in list(self.tasks.items()):
@@ -88,8 +100,9 @@ class AccountDispatcher:
                 del self.tasks[i]
                 task.result()
 
-    def available(self, shared):
-        candidates = [i for i,s in self.states.items() if s=='ready' and i not in self.tasks and (shared or i==0)]
+    def available(self, shared, required_account=None):
+        candidates = [i for i,s in self.states.items() if s=='ready' and i not in self.tasks
+                      and (shared or i==0) and (required_account is None or i == required_account)]
         if not candidates:
             return None
         return next((i for i in candidates if i>self.last),candidates[0])
@@ -98,7 +111,7 @@ class AccountDispatcher:
         self.states[i] = 'busy'
         try:
             auth_failed = await self.worker._process(stream_id, job_id, account_index=i, client=self.clients[i])
-            self.states[i] = 'auth_failed' if i and auth_failed else 'ready'
+            self.states[i] = 'auth_cooldown' if auth_failed else 'ready'
         finally:
             if self.states[i]=='busy':
                 self.states[i]='ready'
@@ -112,6 +125,8 @@ class AccountDispatcher:
                 self.reap()
                 if beat.done():
                     beat.result()
+                if init.done():
+                    init.result()
                 if await maintenance_active(self.worker.redis):
                     await asyncio.sleep(2)
                     continue
@@ -128,7 +143,15 @@ class AccountDispatcher:
                 # Keep a reserved message alive while awaiting the eligible lane.
                 pending_lease = asyncio.create_task(self.worker._touch_job_lease(stream_id))
                 job = await self.worker.queue.get(job_id)
+                if not job or job.get('status') not in {'queued', 'running', 'finalizing'}:
+                    await self.worker.queue.ack(stream_id)
+                    pending_lease.cancel()
+                    await asyncio.gather(pending_lease, return_exceptions=True)
+                    pending_lease = None
+                    continue
                 shared = await eligible(job)
+                pinned = job.get('required_account')
+                required_account = int(pinned) if pinned not in (None, '') else None
                 while not self.worker.stop_event.is_set():
                     self.reap()
                     if pending_lease.done():
@@ -137,10 +160,22 @@ class AccountDispatcher:
                         beat.result()
                     if not await self.worker.circuit.wait_for_consumer(self.worker.stop_event):
                         break
-                    i = self.available(shared)
+                    if init.done():
+                        init.result()
+                    i = self.available(shared, required_account)
                     if i is not None:
                         self.last=i
                         self.tasks[i]=asyncio.create_task(self.execute(i,stream_id,job_id))
+                        break
+                    candidates = [lane for lane in self.states
+                                  if (shared or lane == 0) and (required_account is None or lane == required_account)]
+                    if not candidates or all(self.states[lane] in {'auth_failed', 'auth_cooldown', 'starting'}
+                                             for lane in candidates):
+                        # No authorized lane is currently usable. Return this job
+                        # to the delay queue without consuming a work attempt.
+                        await self.worker.queue.schedule_retry(
+                            stream_id, job_id, PixivAuthenticationUnavailableError('Assigned account unavailable'),
+                            delay_seconds=60)
                         break
                     await asyncio.sleep(.2)
                 pending_lease.cancel()

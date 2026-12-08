@@ -83,3 +83,40 @@ async def test_auxiliary_public_guard_precedes_novel_text():
     with pytest.raises(PrimaryArchiveRequired):
         await client.get_novel_snapshot(42)
     client._call.assert_awaited_once_with(client.api.novel_detail,42)
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_is_account_local_but_429_is_shared(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, 'pixiv_refresh_token', 'primary')
+    monkeypatch.setattr(settings, 'pixiv_request_interval_seconds', 2.0)
+    monkeypatch.setattr(settings, 'pixiv_global_request_interval_seconds', 2.0)
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    from app.core.errors import PixivAuthenticationUnavailableError
+    primary = PixivRateLimiter(redis)
+    a = PixivRateLimiter(redis, account_id='2', interval_seconds=2, auth_cooldown_seconds=30)
+    b = PixivRateLimiter(redis, account_id='3', interval_seconds=2)
+    try:
+        assert primary.key != primary.global_key == a.global_key == b.global_key
+        await a.mark_auth_failure()
+        with pytest.raises(PixivAuthenticationUnavailableError):
+            await a.check_auth_cooldown()
+        await b.check_auth_cooldown()
+        await primary.check_auth_cooldown()
+        assert (await b.status())['state'] == 'ready'
+        await a.penalize('60')
+        assert (await b.status())['state'] == 'cooldown'
+        assert (await primary.status())['state'] == 'cooldown'
+    finally:
+        await redis.aclose()
+
+
+def test_pinned_archive_job_never_rotates_to_another_account():
+    from app.workers.account_dispatch import AccountDispatcher
+    dispatch = AccountDispatcher.__new__(AccountDispatcher)
+    dispatch.states = {0: 'ready', 1: 'auth_cooldown', 2: 'ready'}
+    dispatch.tasks = {}
+    dispatch.last = 0
+    assert dispatch.available(True, 1) is None
+    assert dispatch.available(True, 2) == 2
+    assert dispatch.available(False, 2) is None
