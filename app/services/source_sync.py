@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.base import PixivClient
-from app.core.errors import PixivAuthError, PixivNotFoundError, PixivRemoteError, PixivUnavailableError
+from app.core.errors import PixivAuthError, PixivNotFoundError, PixivRestrictedError, PixivRemoteError, PixivUnavailableError
 from app.core.logging import redact
 from app.models.work import (
     AccountMigrationState, AuthorRelation, PixivWork, SyncRestrict, SyncSource, SyncSourceType,
@@ -23,6 +23,7 @@ from app.services.archive_jobs import ArchiveJobQueue
 from app.services.cache_service import now_utc
 from app.services.sync_jobs import SyncJobQueue
 from app.services.work_sources import upsert_work_sources
+from app.services.resource_status import ResourceLedger, scope_for, source_target
 
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,14 @@ class SourceSyncService:
     async def run_source(self, source: SyncSource, *, full: bool = False) -> dict:
         # Save identity before rollback can expire ORM attributes.
         source_id = source.id
+        target = source_target(source) if self.settings.resource_status_enabled else None
+        if target and not full:
+            until = await ResourceLedger(self.session).cooldown_until(*target, scope_for(self.client))
+            if until is not None:
+                source.next_run_at = until
+                await self.session.commit()
+                return {"source_id": source_id, "complete": False, "skipped": True,
+                        "reason": "resource_cooldown", "next_run_at": until.isoformat()}
         source.last_run_at = now_utc()
         source.last_error = None
         await self.session.commit()
@@ -192,6 +201,12 @@ class SourceSyncService:
                 source.last_error = redact(str(exc))[:1000]
                 source.next_run_at = now_utc() + timedelta(seconds=min(
                     max(300, int(source.interval_seconds)), self.settings.sync_failure_retry_seconds))
+                observed = getattr(exc, "resource_target", None)
+                if self.settings.resource_status_enabled and observed:
+                    record = await ResourceLedger(self.session).failure(
+                        *observed, scope_for(self.client), exc, metadata={"source_ids": [source_id]})
+                    if record is not None and observed == target and record.next_check_at is not None:
+                        source.next_run_at = record.next_check_at
                 await self.session.commit()
             raise
 
@@ -596,13 +611,27 @@ class SourceSyncService:
 
     async def _fetch_illust_page(self, source, user_id: int, params: dict | None):
         if source.source_type == SyncSourceType.AUTHOR:
-            return await self.client.discover_author_illusts(user_id, params)
+            return await self._author_page(source, user_id, params, self.client.discover_author_illusts)
         return await self.client.discover_bookmark_illusts(user_id, source.restrict_mode.value, params)
 
     async def _fetch_novel_page(self, source, user_id: int, params: dict | None):
         if source.source_type == SyncSourceType.AUTHOR:
-            return await self.client.discover_author_novels(user_id, params)
+            return await self._author_page(source, user_id, params, self.client.discover_author_novels)
         return await self.client.discover_bookmark_novels(user_id, source.restrict_mode.value, params)
+
+    async def _author_page(self, source, user_id, params, fetch):
+        try:
+            page = await fetch(user_id, params)
+        except (PixivNotFoundError, PixivRestrictedError) as exc:
+            # A failed pagination cursor or a related author's list does not
+            # prove the parent author is unavailable.
+            if self.settings.resource_status_enabled and not params:
+                exc.resource_target = source_target(source)
+            raise
+        if self.settings.resource_status_enabled and page.items and source_target(source):
+            await ResourceLedger(self.session).recovered(
+                *source_target(source), scope_for(self.client))
+        return page
 
     async def _scan(
         self, fetch_page, old_frontier: set[str], *, full: bool,
@@ -733,9 +762,27 @@ class SourceSyncService:
             return
         subscription, _ = await self._ensure_series_subscription(series_type, str(series_id), interval)
         from app.services.series_archive import SeriesArchiveService
-        await SeriesArchiveService(self.session, self.client, self.archive_queue).enqueue(
-            series_type, int(series_id), force_refresh=strict_remote_check, bookmark_if_missing=False,
-            source_ids=[value for value in (source_id, subscription.id) if value is not None])
+        if self.settings.resource_status_enabled:
+            ledger = ResourceLedger(self.session)
+            scope = scope_for(self.client)
+            until = await ledger.cooldown_until(series_type + "_series", series_id, scope)
+            if until is not None:
+                subscription.next_run_at = until
+                expanded.add(identity)
+                return
+        try:
+            await SeriesArchiveService(self.session, self.client, self.archive_queue).enqueue(
+                series_type, int(series_id), force_refresh=strict_remote_check, bookmark_if_missing=False,
+                source_ids=[value for value in (source_id, subscription.id) if value is not None])
+        except (PixivNotFoundError, PixivRestrictedError) as exc:
+            if not self.settings.resource_status_enabled or not getattr(exc, "resource_target", None):
+                raise
+            # Discovery happens before series DB writes. Save this individual
+            # observation with the parent page checkpoint and keep scanning.
+            record = await ledger.failure(series_type + "_series", series_id, scope_for(self.client), exc,
+                metadata={"source_ids": [v for v in (source_id, subscription.id) if v is not None]})
+            if record and record.next_check_at:
+                subscription.next_run_at = record.next_check_at
         expanded.add(identity)
 
     async def _ensure_series_subscription(self, series_type: str, series_id: str,

@@ -78,13 +78,15 @@ class ResourceLedger:
                .with_for_update().execution_options(populate_existing=True))).scalar_one()
         # Old imported observations cannot overwrite newer live evidence.
         if row.failure_count and now < row.last_checked_at:
+            await self.enrich(row, metadata or {})
             return row
         is_missing = isinstance(exc, PixivNotFoundError)
         previous_missing = row.status in {"suspected_missing", "long_unavailable"}
         same = previous_missing if is_missing else row.status == "restricted"
         # A batch of duplicate jobs is one observation interval, not proof of
         # repeated independent failures. Only spaced checks advance the count.
-        advance = not row.failure_count or not same or row.next_check_at is None or now >= row.next_check_at
+        advance = (not row.failure_count or not same or
+                   (not historical and row.next_check_at is not None and now >= row.next_check_at))
         if advance:
             row.failure_count = row.failure_count + 1 if same else 1
             row.missing_count = row.missing_count + 1 if is_missing and previous_missing else int(is_missing)

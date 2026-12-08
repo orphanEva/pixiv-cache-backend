@@ -23,6 +23,7 @@ from app.db.session import SessionLocal, engine
 from app.models.work import SeriesMember, WorkType, normalize_work_kind
 from app.services.archive_jobs import ArchiveJobQueue
 from app.services.cache_service import CacheService
+from app.services.resource_status import ResourceCooldown
 from app.services.work_sources import record_work_sources
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,8 @@ class ArchiveWorker:
         try:
             async with MaintenanceWriter(self.redis), SessionLocal() as session:
                 service = CacheService(session, client if client is not None else self.client, redis_client=self.redis)
+                if getattr(self.settings, "resource_status_enabled", False):
+                    service.resource_job = job
                 if hasattr(self, "_download_clients") and hasattr(service, "storage"):
                     if account_index not in self._download_clients:
                         self._download_clients[account_index] = service.storage.create_http_client()
@@ -173,6 +176,14 @@ class ArchiveWorker:
                         "duration_ms": round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
             outcome = "succeeded"
+        except ResourceCooldown as exc:
+            # This job did not probe Pixiv. Keep the existing durable observation
+            # and retire only this redundant queue entry.
+            await self.queue.mark_dead(job_id, exc, reason="resource_cooldown")
+            logger.info("archive_resource_check_skipped", extra={
+                "job_id": job_id, "pixiv_id": job["pixiv_id"], "execution_account": account_label})
+            acknowledge = True
+            outcome = "route_deferred"
         except PrimaryArchiveRequired as exc:
             if not account_index:
                 raise

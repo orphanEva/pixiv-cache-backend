@@ -31,6 +31,7 @@ from app.schemas.pixiv import (
     AssetResponse, HistoryResponse, RemoteSnapshot, VersionSummary, WorkResponse,
 )
 from app.storage.local_storage import LocalStorage
+from app.services.resource_status import ResourceLedger, ResourceCooldown, scope_for
 
 logger = logging.getLogger(__name__)
 ILLUSTRATION_TYPES = (WorkType.ILLUST, WorkType.MANGA, WorkType.UGOIRA)
@@ -82,6 +83,7 @@ class CacheService:
         if self.public_only:
             self.storage.rate_limiter = client.rate_limiter
         self.settings = get_settings()
+        self.resource_job: dict | None = None
         if redis_client is None:
             from app.core.redis_client import get_redis
             redis_client = get_redis()
@@ -158,6 +160,11 @@ class CacheService:
             if work and not refresh:
                 self._require_local_access(work)
                 return self._to_response(work, "local")
+            ledger = ResourceLedger(self.session) if self.settings.resource_status_enabled else None
+            scope = scope_for(self.client) if ledger else None
+            if ledger and self.resource_job is not None and self.resource_job.get("priority") != "manual":
+                if await ledger.cooldown_until(work_kind, work_id, scope):
+                    raise ResourceCooldown("Account-scoped resource check is not due")
             try:
                 if work is None and bookmark_if_missing:
                     # User-requested archives only: automatic author/source scans
@@ -171,11 +178,20 @@ class CacheService:
                 snapshot = await self._remote_snapshot(pixiv_id, work_type)
                 if work_identity(snapshot.work_type, snapshot.pixiv_id) != (work_kind, work_id):
                     raise ValueError("Remote work identity does not match the requested work")
-            except PixivNotFoundError as exc:
-                await self._mark_remote_status(work, WorkStatus.DELETED, str(exc))
-                raise
-            except PixivRestrictedError as exc:
-                await self._mark_remote_status(work, WorkStatus.RESTRICTED, str(exc))
+            except (PixivNotFoundError, PixivRestrictedError) as exc:
+                if ledger:
+                    job = self.resource_job or {}
+                    await ledger.failure(work_kind, work_id, scope_for(self.client), exc, metadata={
+                        "title": job.get("display_title"),
+                        "author_id": job.get("display_author_id"),
+                        "author_name": job.get("display_author_name"),
+                        "source_ids": job.get("source_ids") or [],
+                    })
+                await self._mark_remote_status(work,
+                    WorkStatus.DELETED if isinstance(exc, PixivNotFoundError) else WorkStatus.RESTRICTED,
+                    str(exc))
+                if ledger and (work is None or self.public_only):
+                    await self.session.commit()
                 raise
             except (PixivAuthenticationUnavailableError, PixivAuthenticationError):
                 raise
@@ -246,6 +262,8 @@ class CacheService:
                     raise
 
             if token_unchanged and binary_unchanged:
+                if ledger:
+                    await ledger.recovered(work_kind, work_id, scope_for(self.client), archived=True)
                 # 系列关系可能调整但作品内容指纹不变；不能因此漏掉关联更新。
                 await self._sync_series(snapshot)
                 if snapshot.series_id is not None or snapshot.work_type == WorkType.NOVEL:
@@ -360,6 +378,8 @@ class CacheService:
                         size_bytes=item["size_bytes"],
                     ))
                 await self._sync_tags(work_id, snapshot.tags, work_kind=work_kind)
+                if ledger:
+                    await ledger.recovered(work_kind, work_id, scope_for(self.client), archived=True)
                 lock.ensure_alive()
                 commit_started = True
                 await self.session.commit()

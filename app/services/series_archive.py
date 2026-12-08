@@ -15,6 +15,8 @@ from app.models.work import PixivWork, Series, SeriesMember, SyncSource, WorkSou
 from app.services.archive_jobs import ArchiveJobQueue
 from app.services.work_sources import upsert_work_sources
 from app.services.cache_service import now_utc, utc_naive, upsert_series_row, session_dialect
+from app.services.resource_status import ResourceLedger, scope_for
+from app.core.errors import PixivNotFoundError, PixivRestrictedError
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +39,16 @@ class SeriesArchiveService:
         work_kind = normalize_work_kind(series_type)
         await require_writes_allowed(self.queue.redis)
         if discovery is None:
-            discovery = (
-                await self.client.discover_novel_series(series_id)
-                if series_type == "novel"
-                else await self.client.discover_manga_series(series_id)
-            )
+            try:
+                discovery = (
+                    await self.client.discover_novel_series(series_id)
+                    if series_type == "novel"
+                    else await self.client.discover_manga_series(series_id)
+                )
+            except (PixivNotFoundError, PixivRestrictedError) as exc:
+                if get_settings().resource_status_enabled:
+                    exc.resource_target = (series_type + "_series", str(series_id))
+                raise
         await require_writes_allowed(self.queue.redis)
         sources = ArchiveJobQueue._source_values(source_id, source_ids)
         works = discovery["works"]
@@ -126,6 +133,9 @@ class SeriesArchiveService:
         # Skipped cached members still belong to every requesting sync source.
         if skipped_ids and sources:
             await upsert_work_sources(self.session, skipped_ids, sources, work_kind=work_kind)
+        if get_settings().resource_status_enabled:
+            await ResourceLedger(self.session).recovered(
+                series_type + "_series", sid, scope_for(self.client), archived=True)
         await self.session.commit()
 
         count = 0
