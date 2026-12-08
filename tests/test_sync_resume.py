@@ -291,7 +291,7 @@ async def test_worker_clears_restart_checkpoint_and_honors_disabled(monkeypatch,
             events.append("reset_committed")
     class Queue:
         async def mark_running(self, *args):
-            return {"source_id": 9, "full": True, "restart_scan": True}
+            return {"source_id": 9, "full": True, "restart_scan": True, "attempts": 1}
         async def clear_restart_scan(self, _):
             assert source.scan_state_json is None
             events.append("flag_consumed")

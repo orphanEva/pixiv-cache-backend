@@ -17,6 +17,7 @@ def test_archive_schema_contract():
         "work_history_files",
         "work_tag_relation",
         "sync_sources",
+        "author_relations",
         "work_sources",
         "account_migration_state",
         "account_migration_runs",
@@ -51,7 +52,7 @@ def test_typed_series_composite_keys():
 def test_v7_persistent_sync_state_and_series_sources():
     from app.models.work import SyncSource, SyncSourceType
     expected = {"author", "bookmarks", "novel_series", "manga_series", "followed_series", "watchlist"}
-    assert {item.value for item in SyncSourceType} == expected
+    assert {item.value for item in SyncSourceType} == expected | {"followed_authors"}
     assert {"expand_series", "scan_state_json"} <= set(SyncSource.__table__.columns.keys())
     sql = Path("sql/pixiv_archive.sql").read_text(encoding="utf-8")
     migration = Path("sql/upgrades/v6_to_v7.sql").read_text(encoding="utf-8")
@@ -82,7 +83,12 @@ def test_legacy_watchlist_rows_remain_readable_and_all_sql_paths_preserve_types(
         declarations = re.findall(r"\btype ENUM\(([^)]+)\)", sql)
         source_types = [set(re.findall(r"'([^']+)'", declaration))
                         for declaration in declarations if "'author'" in declaration]
-        assert source_types == [expected], filename
+        # Historical upgrades describe the schema at their target version.
+        # Followed authors was added in v9; earlier upgrades must not assume it.
+        target_types = expected - {"followed_authors"} if filename.endswith(
+            ("v6_to_v7.sql", "v7_to_v8.sql")
+        ) else expected
+        assert source_types == [target_types], filename
 
 
 def test_both_v7_branches_have_a_safe_upgrade_path():
@@ -141,26 +147,20 @@ def test_v9_namespace_keys_and_manual_backfill():
     assert "REFERENCES works(id)" not in ddl
 
 
-def test_compose_contains_separate_archive_worker():
+def test_compose_runs_all_backend_workers_in_single_supervised_container():
+    from scripts.run_services import SERVICES
     compose = Path("docker-compose.yml").read_text()
-    assert "worker:" in compose
-    assert 'python", "-m", "app.workers.archive_worker' in compose
-    assert "stop_grace_period: 30m" in compose
-
-
-def test_compose_contains_separate_sync_worker():
-    compose = Path("docker-compose.yml").read_text()
-    assert "sync:" in compose
-    assert 'python", "-m", "app.workers.sync_worker' in compose
-    assert "SYNC_WORKER_HEARTBEAT_KEY" in compose
-
-
-def test_compose_contains_separate_maintenance_worker():
-    compose = Path("docker-compose.yml").read_text()
-    assert "maintenance:" in compose
-    assert 'python", "-m", "app.workers.integrity_worker' in compose
-    assert "WORKER_HEARTBEAT_KEY" in compose
-
+    dockerfile = Path("Dockerfile").read_text()
+    assert "api:" in compose and "stop_grace_period: 30m" in compose
+    assert 'CMD ["python", "-m", "scripts.run_services"]' in dockerfile
+    assert SERVICES == {
+        "api": ["-m", "scripts.run_api"],
+        "archive": ["-m", "app.workers.archive_worker"],
+        "sync": ["-m", "app.workers.sync_worker"],
+        "media": ["-m", "app.workers.media_worker"],
+        "integrity": ["-m", "app.workers.integrity_worker"],
+    }
+    assert "worker:" not in compose and "maintenance:" not in compose
 
 
 def test_current_ddl_has_chinese_comments_for_every_table_and_column():

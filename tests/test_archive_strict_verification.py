@@ -130,3 +130,30 @@ async def test_auxiliary_denial_is_terminal_without_cross_account_retry(monkeypa
     assert job["execution_account"] == "account-1"
     assert delayed is None and remaining == 0 and dead_events == 1
     assert events == ["cache_result", "member_failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("errno,key", [
+    (1062, "tags.uk_tag_name"),
+    (1213, "deadlock"),
+    (1205, "lock wait timeout"),
+])
+async def test_database_contention_requeues_without_marking_work_failed(monkeypatch, errno, key):
+    from sqlalchemy.exc import IntegrityError, OperationalError
+    exc = (IntegrityError("INSERT", {}, Exception(errno, f"Duplicate entry 'x' for key '{key}'"))
+           if errno == 1062 else OperationalError("INSERT", {}, Exception(errno, key)))
+    job, delayed, remaining, dead_events, events = await process_result(monkeypatch, exc)
+    assert job["status"] == "retry_wait"
+    assert job["attempts"] == 1
+    assert delayed is not None and remaining == 0 and dead_events == 0
+    assert events == ["cache_result"]
+
+
+@pytest.mark.asyncio
+async def test_database_contention_is_bounded_by_max_attempts(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    exc = OperationalError("INSERT", {}, Exception(1213, "deadlock"))
+    job, delayed, remaining, dead_events, events = await process_result(monkeypatch, exc, max_attempts=1)
+    assert job["status"] == "dead" and job["dead_reason"] == "retry_exhausted"
+    assert delayed is None and remaining == 0 and dead_events == 1
+    assert events == ["cache_result", "member_failed"]

@@ -165,12 +165,12 @@ CREATE TABLE sync_sources (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='作者、收藏、合集及兼容旧小说追更的持久化自动同步配置';
 
 CREATE TABLE author_relations (
-  source_author_id VARCHAR(32) NOT NULL,
-  target_author_id VARCHAR(32) NOT NULL,
-  relation VARCHAR(16) NOT NULL,
-  last_seen_at DATETIME NOT NULL,
+  source_author_id VARCHAR(32) NOT NULL COMMENT '来源作者 ID',
+  target_author_id VARCHAR(32) NOT NULL COMMENT '目标作者 ID',
+  relation VARCHAR(16) NOT NULL COMMENT '发现关系类型',
+  last_seen_at DATETIME NOT NULL COMMENT '最近发现时间',
   PRIMARY KEY (source_author_id, target_author_id, relation)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='作者之间的发现关系';
 
 CREATE TABLE work_sources (
   work_kind ENUM('illust','novel') NOT NULL COMMENT '作品身份命名空间，漫画和动图属于插画',

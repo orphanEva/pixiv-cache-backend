@@ -17,11 +17,11 @@ JOB_ID = "1234567890abcdef1234567890abcdef"
 READ_TOOLS = {
     "series_archive_status", "list_jobs", "get_job", "list_sync_sources", "get_sync_source",
     "account_identity", "list_account_migrations", "get_account_migration",
-    "list_account_migration_items", "ops_status",
+    "list_account_migration_items", "ops_status", "list_author_relations",
 }
 WRITE_TOOLS = {
     "archive_work", "archive_series", "retry_job", "upsert_author_source", "upsert_bookmark_source",
-    "upsert_series_source", "upsert_followed_series_source", "patch_sync_source", "run_sync_source",
+    "upsert_series_source", "upsert_followed_series_source", "upsert_followed_authors_source", "patch_sync_source", "run_sync_source",
     "create_account_migration", "retry_account_migration", "generate_ugoira_preview",
 }
 
@@ -70,7 +70,7 @@ async def test_action_catalog_and_annotations_describe_remote_side_effects():
     assert tools["patch_sync_source"].annotations.destructive_hint is True
     assert tools["archive_work"].input_schema["properties"]["expand_series"]["default"] is True
     assert tools["archive_work"].input_schema["properties"]["bookmark_if_missing"]["default"] is True
-    assert tools["upsert_bookmark_source"].input_schema["properties"]["expand_series"]["default"] is False
+    assert tools["upsert_bookmark_source"].input_schema["properties"]["expand_series"]["default"] is True
     assert "privately bookmark" in tools["create_account_migration"].description
     for tool in tools.values():
         assert not {"url", "path", "token", "cookie", "api_key", "password", "sql"}.intersection(
@@ -99,11 +99,16 @@ async def test_action_catalog_and_annotations_describe_remote_side_effects():
      {"include_illust": False, "include_novel": True, "interval_seconds": 21600, "run_now": False}, None),
     ("upsert_bookmark_source", {}, "POST", "/api/sync/sources/bookmarks/self",
      {"restrict": "public", "include_illust": True, "include_novel": True,
-      "expand_series": False, "interval_seconds": 21600, "run_now": True}, None),
+      "expand_series": True, "interval_seconds": 21600, "run_now": True}, None),
     ("upsert_bookmark_source", {"user_id": "self", "restrict": "private", "expand_series": True},
      "POST", "/api/sync/sources/bookmarks/self",
      {"restrict": "private", "include_illust": True, "include_novel": True,
       "expand_series": True, "interval_seconds": 21600, "run_now": True}, None),
+    ("list_author_relations", {"source_author_id": 42, "relation": "bookmark"}, "GET", "/api/sync/author-relations",
+     {"page": 1, "page_size": 50, "source_author_id": "42", "relation": "bookmark"}, None),
+    ("upsert_followed_authors_source", {"restrict": "private", "run_now": False}, "POST",
+     "/api/sync/sources/followed-authors", {"restrict": "private", "include_illust": True,
+      "include_novel": True, "interval_seconds": 21600, "run_now": False}, None),
     ("upsert_series_source", {"series_type": "novel", "series_id": 15, "interval_seconds": 300},
      "POST", "/api/sync/sources/series/novel/15", {"interval_seconds": 300, "run_now": True}, None),
     ("upsert_followed_series_source", {"include_manga": False, "run_now": False},

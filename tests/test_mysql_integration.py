@@ -608,6 +608,7 @@ async def test_library_api_service_filters_sources_history_and_stats(tmp_path: P
             session.add(source)
             await session.commit()
             await session.refresh(source)
+            source_id = source.id  # CacheService rolls back an optimistic read, expiring ORM objects.
 
             cached = await CacheService(
                 session,
@@ -619,11 +620,11 @@ async def test_library_api_service_filters_sources_history_and_stats(tmp_path: P
             await record_work_sources(
                 session,
                 str(work_id),
-                [source.id], work_kind="novel",
+                [source_id], work_kind="novel",
             )
             relation = await session.get(
                 WorkSource,
-                {"work_kind": "novel", "work_id": str(work_id), "source_id": source.id},
+                {"work_kind": "novel", "work_id": str(work_id), "source_id": source_id},
             )
             assert relation is not None
 
@@ -637,7 +638,7 @@ async def test_library_api_service_filters_sources_history_and_stats(tmp_path: P
                 author_id="424242",
                 tags=[tag_name],
                 tag_mode="all",
-                source_id=source.id,
+                source_id=source_id,
                 is_ai=False,
                 x_restrict=0,
                 search_novel_text=False,
@@ -648,7 +649,7 @@ async def test_library_api_service_filters_sources_history_and_stats(tmp_path: P
             item = listing.items[0]
             assert item.pixiv_id == work_id
             assert item.tags[0].name == tag_name
-            assert item.source_ids == [source.id]
+            assert item.source_ids == [source_id]
             assert item.current_file_count == 1
             assert item.current_size_bytes > 0
 
@@ -661,7 +662,7 @@ async def test_library_api_service_filters_sources_history_and_stats(tmp_path: P
             assert detail is not None
             assert detail.novel_content == "library novel body searchable"
             assert detail.raw_meta["probe"] == "library"
-            assert detail.sources[0].source_id == source.id
+            assert detail.sources[0].source_id == source_id
             assert detail.current_files[0].download_url.endswith("/novel.txt")
             assert detail.current_files[0].local_path is None
 
@@ -708,7 +709,7 @@ async def test_library_api_service_filters_sources_history_and_stats(tmp_path: P
                 delete(PixivWork).where(PixivWork.id == str(work_id))
             )
             await session.execute(
-                delete(SyncSource).where(SyncSource.id == source.id)
+                delete(SyncSource).where(SyncSource.id == source_id)
             )
             await session.execute(delete(Tag).where(Tag.name == tag_name))
             await session.commit()

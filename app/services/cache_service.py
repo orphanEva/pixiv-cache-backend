@@ -378,6 +378,11 @@ class CacheService:
             source = "remote-created" if new_no == 1 else "remote-updated"
             logger.info("cache_materialized", extra={"pixiv_id": pixiv_id, "work_type": snapshot.work_type.value, "version": new_no, "source": source})
             return self._to_response(work, source)
+        except BaseException:
+            # Also cover failures in the metadata-only update and remote-status
+            # commit paths. Release DB row locks before releasing the work lease.
+            await self.session.rollback()
+            raise
         finally:
             await lock.release()
 

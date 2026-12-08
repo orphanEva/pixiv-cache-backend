@@ -24,7 +24,7 @@ from app.services.source_sync import SourceSyncService
 @pytest.mark.asyncio
 @pytest.mark.parametrize("full,frontier", [(False, None), (True, {"novel": ["100"]})])
 async def test_reopened_scan_checks_changed_unchanged_and_missing_archives(tmp_path, monkeypatch, full, frontier):
-    """The MySQL-style checkpoint and Redis work queue recover independently."""
+    """Full scans force verification; incremental author scans retain fresh archives across restart."""
     settings = get_settings()
     for name, value in {"sync_max_pages_per_run": 1, "sync_page_delay_seconds": 0,
                         "sync_work_recheck_ttl_seconds": 86400, "remote_check_ttl_seconds": 86400,
@@ -82,7 +82,7 @@ async def test_reopened_scan_checks_changed_unchanged_and_missing_archives(tmp_p
             await session.commit()
             result = await SourceSyncService(session, client, redis).run_source(source, full=full)
             assert result["complete"] is False
-            assert source.scan_state_json["lanes"]["novel"]["strict_remote_check"] is True
+            assert source.scan_state_json["lanes"]["novel"]["strict_remote_check"] is full
             assert source.scan_state_json["lanes"]["novel"]["next_params"] == {"offset": 1}
         # Simulate a process restart: re-open source session and service, while
         # previously submitted archive work remains in the durable Redis stream.
@@ -90,12 +90,12 @@ async def test_reopened_scan_checks_changed_unchanged_and_missing_archives(tmp_p
             source = await session.get(SyncSource, 1)
             result = await SourceSyncService(session, client, redis).run_source(source)
             assert result["complete"] is True
-            assert result["strict_remote_check"] is True
+            assert result["strict_remote_check"] is full
             assert source.scan_state_json is None
         assert client.pages == [None, {"offset": 1}]
         queue = ArchiveJobQueue(redis)
         messages = await redis.xrange(queue.stream)
-        assert len(messages) == 3
+        assert len(messages) == (3 if full else 1)
         for _, message in messages:
             job = await queue.get(message["job_id"])
             assert job["force_refresh"] is True
@@ -104,12 +104,16 @@ async def test_reopened_scan_checks_changed_unchanged_and_missing_archives(tmp_p
                     job["pixiv_id"], WorkType(job["kind"]), True, bypass_ttl=job["force_refresh"])
         async with sessions() as session:
             works = (await session.execute(select(PixivWork))).scalars().all()
-            assert {work.id: work.current_version_no for work in works} == {"100": 2, "99": 1, "98": 1}
+            assert {work.id: work.current_version_no for work in works} == {"100": 2 if full else 1, "99": 1, "98": 1}
             versions = (await session.execute(select(PixivVersion))).scalars().all()
-            assert Counter(version.work_id for version in versions) == {"100": 2, "99": 1, "98": 1}
-        assert client.checks == {100: 1, 99: 1, 98: 1}
+            assert Counter(version.work_id for version in versions) == {"100": 2 if full else 1, "99": 1, "98": 1}
+        assert client.checks == ({100: 1, 99: 1, 98: 1} if full else {98: 1})
         assert (tmp_path / "novel/100/versions/1/novel.txt").read_text() == "work-100-v1"
-        assert (tmp_path / "novel/100/versions/2/novel.txt").read_text() == "work-100-v2"
+        v2 = tmp_path / "novel/100/versions/2/novel.txt"
+        if full:
+            assert v2.read_text() == "work-100-v2"
+        else:
+            assert not v2.exists()
     finally:
         await redis.aclose()
         await engine.dispose()
@@ -164,7 +168,8 @@ async def test_self_bookmarks_bind_account_before_reusing_checkpoint(monkeypatch
 async def test_completed_empty_frontier_is_incremental_not_another_first_scan(monkeypatch):
     source = SimpleNamespace(id=1, source_type=SyncSourceType.AUTHOR, remote_user_id="42",
         account_id=None, include_illust=False, include_novel=True, expand_series=False,
-        interval_seconds=3600, frontier_json={"novel": []}, scan_state_json=None)
+        interval_seconds=3600, frontier_json={"novel": []}, scan_state_json=None,
+        last_success_at=None, author_graph_depth=None)
     class Session:
         async def commit(self):
             pass
