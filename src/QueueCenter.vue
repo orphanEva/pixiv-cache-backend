@@ -2,9 +2,11 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api, query } from './api'
 import ArchiveActivity from './ArchiveActivity.vue'
+import ArchiveSubmit from './ArchiveSubmit.vue'
 const props = defineProps({detail: Function})
 const kind=ref('sync'), status=ref('running'), page=ref(1), cursor=ref('0'), previous=ref([])
 const data=ref(null), error=ref(''), loading=ref(false), auto=ref(true), updated=ref('')
+const lookup=ref(''), appliedLookup=ref(''), replayBusy=ref('')
 let timer, generation=0, disposed=false
 const ops=ref({pool:null,pressure:null,disk:null,circuit:null}), opsError=ref(''), opsLoading=ref(false)
 const recovery=ref(null), recoveryCursor=ref('0'), recoveryBusy=ref(false), recoveryMessage=ref('')
@@ -50,13 +52,22 @@ async function load(silent=false){
   const token=++generation
   loading.value=true;error.value=''
   try {
-    const d=await api(query('/api/dashboard/queues/'+kind.value, {status:status.value,...(kind.value==='sync'?{cursor:cursor.value}:{page:page.value,page_size:30})}))
+    const d=await api(query('/api/dashboard/queues/'+kind.value, {status:status.value,...(kind.value==='sync'?{cursor:cursor.value}:{page:page.value,page_size:30,lookup:appliedLookup.value})}))
     if(!disposed && token===generation){data.value=d;updated.value=new Date().toLocaleTimeString()}
   } catch(e){if(!disposed && token===generation)error.value=e.message}
   finally{if(!disposed && token===generation)loading.value=false}
 }
 function reset(){page.value=1;cursor.value='0';previous.value=[];data.value=null;load()}
-function change(k){kind.value=k;status.value='running';reset()}
+function change(k){kind.value=k;status.value='running';lookup.value='';appliedLookup.value='';reset()}
+function searchId(){appliedLookup.value=lookup.value.trim();status.value='';reset()}
+function clearId(){lookup.value='';appliedLookup.value='';reset()}
+function submitted(id){lookup.value=id;searchId()}
+async function replay(j){
+  if(replayBusy.value||!window.confirm('重新投递原任务，保留原来源？'))return
+  replayBusy.value=j.job_id;error.value=''
+  try{const result=await api('/api/ops/jobs/'+encodeURIComponent(j.job_id)+'/replay','POST');if(!disposed){props.detail('重新投递结果',result);status.value='';reset()}}
+  catch(e){if(!disposed)error.value=e.message}finally{replayBusy.value=''}
+}
 function next(){if(kind.value==='sync'){if(!data.value?.next_cursor)return;previous.value.push(cursor.value);cursor.value=data.value.next_cursor}else page.value++;data.value=null;load()}
 function back(){if(kind.value==='sync'){if(!previous.value.length)return;cursor.value=previous.value.pop()}else page.value--;data.value=null;load()}
 function name(j){return j.source?.author_name || j.source?.author_id || j.source?.remote_user_id || '来源已删除或未知'}
@@ -101,6 +112,13 @@ onUnmounted(()=>{disposed=true;generation++;clearInterval(timer)})
     <label><input type="checkbox" v-model="auto">首页自动刷新（10 秒）</label>
     <small v-if="updated">更新于 {{updated}}</small>
   </div>
+  <ArchiveSubmit v-if="kind==='archive'" @submitted="submitted"/>
+  <form v-if="kind==='archive'" class="toolbar" @submit.prevent="searchId">
+    <input type="search" v-model.trim="lookup" placeholder="Pixiv 作品 ID / Redis 任务 ID" maxlength="32" pattern="(?:[1-9][0-9]{0,19}|[0-9a-fA-F]{32})?">
+    <button :disabled="loading">精确搜索</button><button type="button" @click="clearId">清除</button>
+  </form>
+  <p v-if="data?.search_index_ready===false" class="muted">历史搜索索引正在初始化，当前结果可能不完整。</p>
+  <p v-if="data?.search_limited" class="muted">此 ID 的历史索引超过 1000 条，当前仅展示有限结果。</p>
   <p v-if="error" class="error" role="alert">{{error}}</p>
   <p v-if="loading" class="muted">正在读取任务…</p>
   <p v-if="data" class="muted">历史保留约 {{Math.round(data.retention_seconds/86400*10)/10}} 天（以 Redis 实际保留为准）。{{kind==='sync'?'同步源按游标分批读取；本批无记录不代表全队列为空，仍可继续翻页。':'已下载历史可在作品库查看。'}}</p>
@@ -116,7 +134,7 @@ onUnmounted(()=>{disposed=true;generation++;clearInterval(timer)})
         <td v-if="kind==='sync'"><span v-if="j.result?.skipped">本次跳过</span><span v-else-if="j.result?.complete===false">本次结束，尚未扫完</span><span v-else-if="j.result?.complete===true">扫描完成</span><span v-else>{{j.source?.continuation_pending?'有续扫检查点':'—'}}</span><small class="block" v-if="j.result?.archive_jobs!==undefined">投递 {{j.result.archive_jobs}} 项</small></td>
         <td v-else>{{sourceText(j)}}<small v-if="j.retry_at" class="block">重试：{{j.retry_at}}</small></td>
         <td>{{j.attempts??0}}<small class="block">{{j.error_type||'—'}}</small><small v-if="j.dead_reason" class="block">{{j.dead_reason}}</small></td>
-        <td><button @click="props.detail('队列任务详情',j)">详情</button></td>
+        <td><button @click="props.detail('队列任务详情',j)">详情</button><button v-if="kind==='archive'&&['succeeded','dead','failed'].includes(j.status)&&!['PixivNotFoundError','PixivRestrictedError','ResourceCooldown'].includes(j.error_type)" :disabled="!!replayBusy" @click="replay(j)">重新投递</button></td>
       </tr></tbody>
     </table>
     <p v-if="!rows.length" class="muted">本批没有匹配任务。</p>
