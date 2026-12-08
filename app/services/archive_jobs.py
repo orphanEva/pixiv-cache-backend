@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -62,6 +63,23 @@ class ArchiveJobQueue:
         self.status_index_prefix = self.settings.archive_job_status_index_prefix
         self.dead_stream = self.settings.archive_job_dead_stream
         self._group_ready = False
+        self.work_lookup_enabled = True
+
+    @property
+    def work_lookup_key(self):
+        return self.index_zset + ":work_lookup:v1"
+
+    @property
+    def work_lookup_expiry(self):
+        return self.work_lookup_key + ":expires"
+
+    @property
+    def work_lookup_ready(self):
+        return self.work_lookup_key + ":ready"
+
+    @staticmethod
+    def lookup_member(kind, pixiv_id, job_id):
+        return f"{int(pixiv_id)}:{normalize_job_kind(WorkType(kind)).value}:{job_id}"
 
     async def ensure_group(self) -> None:
         """确保 Redis Stream consumer group 已存在。"""
@@ -185,6 +203,15 @@ return #ids
             if status not in ACTIVE_STATUSES:
                 await self.redis.eval(script, 2, self.status_index_key(status),
                                       self.index_zset, repr(cutoff), self.status_prefix, status)
+        if self.work_lookup_enabled:
+            await self.redis.eval("""
+local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, 1000)
+for _, member in ipairs(expired) do
+    redis.call('ZREM', KEYS[1], member)
+    redis.call('ZREM', KEYS[2], member)
+end
+return #expired
+""", 2, self.work_lookup_key, self.work_lookup_expiry, repr(time.time()))
 
     async def enqueue(
         self,
@@ -271,6 +298,7 @@ if existing then
     redis.call('PERSIST', key)
     redis.call('PERSIST', key .. ':sources')
     redis.call('PERSIST', KEYS[1])
+    redis.call('ZADD', KEYS[7], 0, fields.pixiv_id .. ':' .. fields.kind .. ':' .. existing)
     return {existing, 1}
   end
 end
@@ -280,13 +308,14 @@ redis.call('SET', KEYS[1], ARGV[1])
 redis.call('ZADD', KEYS[4], ARGV[9], ARGV[1])
 redis.call('ZADD', KEYS[5], ARGV[9], ARGV[1])
 redis.call('XADD', KEYS[6], '*', 'job_id', ARGV[1])
+redis.call('ZADD', KEYS[7], 0, fields.pixiv_id .. ':' .. fields.kind .. ':' .. ARGV[1])
 return {ARGV[1], 0}
 """
         accepted_id, deduplicated = await self.redis.eval(
-            script, 6, dedupe, self.status_key(job_id), self.source_key(job_id),
+            script, 7, dedupe, self.status_key(job_id), self.source_key(job_id),
             self.index_zset, self.status_index_key("queued"),
             self.priority_stream if priority == "manual" else self.stream,
-            job_id, json.dumps(mapping), self.status_prefix,
+            self.work_lookup_key, job_id, json.dumps(mapping), self.status_prefix,
             str(self.settings.archive_job_status_ttl_seconds),
             str(self.settings.archive_job_dedupe_ttl_seconds), json.dumps(sources),
             mapping["force_refresh"], mapping["bookmark_if_missing"], repr(created_ts),
@@ -309,14 +338,75 @@ return {ARGV[1], 0}
         value["source_ids"] = sorted(int(item) for item in values)
         return value
 
+    async def search_jobs(self, lookup: str, *, status: str | None = None,
+                          page: int = 1, page_size: int = 50) -> dict:
+        """Exact ID search. Never perform a full queue scan per HTTP request."""
+        lookup = lookup.strip().lower()
+        if status is not None and status not in JOB_STATUSES:
+            raise ValueError("Unknown archive job status")
+        ready = True
+        limited = False
+        members = []
+        if re.fullmatch(r"[0-9a-f]{32}", lookup):
+            ids = [lookup]
+        elif re.fullmatch(r"[1-9][0-9]{0,19}", lookup):
+            prefix = lookup + ":"
+            # All scores are zero; lexicographic range is an exact ID prefix.
+            members = await self.redis.zrangebylex(self.work_lookup_key,
+                "[" + prefix, "[" + prefix + "~", start=0, num=1001)
+            limited = len(members) > 1000
+            members = members[:1000]
+            ids = [member.rsplit(":", 1)[1] for member in members]
+            ready = bool(await self.redis.exists(self.work_lookup_ready))
+            # The active dedupe owner remains discoverable even while the
+            # batched legacy lookup migration is still running.
+            owners = await self.redis.mget([self.dedupe_key(kind, int(lookup))
+                for kind in (WorkType.NOVEL, WorkType.ILLUST)])
+            ids.extend(owner for owner in owners if owner)
+        else:
+            raise ValueError("Enter a numeric Pixiv ID or 32-character job ID")
+        ids = list(dict.fromkeys(ids))
+        rows = []
+        missing = set()
+        for start in range(0, len(ids), 200):
+            batch = ids[start:start + 200]
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for jid in batch:
+                    pipe.hgetall(self.status_key(jid))
+                    pipe.smembers(self.source_key(jid))
+                raw = await pipe.execute()
+            for jid, job, sources in zip(batch, raw[::2], raw[1::2]):
+                if not job:
+                    missing.add(jid)
+                    continue
+                value = self._decode(job)
+                value["source_ids"] = sorted(int(item) for item in sources)
+                if (not status or value["status"] == status) and (len(lookup) == 32 or str(value["pixiv_id"]) == lookup):
+                    rows.append(value)
+        stale = [member for member in members if member.rsplit(":", 1)[1] in missing]
+        if stale:
+            async with self.redis.pipeline(transaction=True) as pipe:
+                pipe.zrem(self.work_lookup_key, *stale)
+                pipe.zrem(self.work_lookup_expiry, *stale)
+                await pipe.execute()
+        rows.sort(key=lambda row: (row.get("created_ts", 0), row["job_id"]), reverse=True)
+        total = len(rows)
+        start = (page - 1) * page_size
+        return {"items": rows[start:start + page_size], "search_index_ready": ready,
+                "search_limited": limited, "pagination": {"page": page, "page_size": page_size,
+                "total": total, "pages": math.ceil(total / page_size)}}
+
     async def list_jobs(
         self,
         *,
         status: str | None = None,
         page: int = 1,
         page_size: int = 50,
+        lookup: str | None = None,
     ) -> dict[str, Any]:
         """按创建时间倒序分页查询归档任务，可按状态过滤。"""
+        if lookup is not None:
+            return await self.search_jobs(lookup, status=status, page=page, page_size=page_size)
         if status is not None and status not in JOB_STATUSES:
             raise ValueError(f"不支持的归档任务状态: {status}")
         await self._prune_indices()
@@ -523,7 +613,42 @@ return 1
         return promoted
 
     async def mark_succeeded(self, job_id: str, result: dict[str, Any]) -> None:
-        """记录任务成功结果并释放作品去重 key。"""
+        """Record success only after durable storage and source writes."""
+        if self.work_lookup_enabled:
+            job = await self.get(job_id)
+            if not job:
+                raise RuntimeError("Cannot finalize missing archive job")
+            member = self.lookup_member(job["kind"], job["pixiv_id"], job_id)
+            script = """
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status == 'dead' or status == 'failed' or status == 'retry_wait' then return 0 end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2])/1000000
+redis.call('HSET', KEYS[1], 'status', 'succeeded', 'finished_at', ARGV[2],
+ 'retry_at', '', 'result', ARGV[3], 'error_type', '', 'error', '', 'dead_reason', '')
+if redis.call('GET', KEYS[3]) == ARGV[1] then redis.call('DEL', KEYS[3]) end
+redis.call('ZREM', KEYS[4], ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+redis.call('EXPIRE', KEYS[2], ARGV[4])
+redis.call('ZADD', KEYS[5], now, ARGV[1])
+redis.call('ZADD', KEYS[6], 0, ARGV[5])
+redis.call('ZADD', KEYS[7], now + tonumber(ARGV[4]), ARGV[5])
+for i=8,#KEYS do redis.call('ZREM', KEYS[i], ARGV[1]) end
+redis.call('ZADD', KEYS[8], now, ARGV[1])
+return 1
+"""
+            keys = [self.status_key(job_id), self.source_key(job_id),
+                self.dedupe_key(WorkType(job["kind"]), int(job["pixiv_id"])),
+                self.retry_zset, self.index_zset, self.work_lookup_key, self.work_lookup_expiry,
+                self.status_index_key("succeeded"),
+                *[self.status_index_key(s) for s in JOB_STATUSES if s != "succeeded"]]
+            saved = await self.redis.eval(script, len(keys), *keys, job_id, utc_iso(),
+                json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                self.settings.archive_job_status_ttl_seconds, member)
+            if not saved:
+                raise RuntimeError("Archive job no longer eligible for success")
+            return
         await self.redis.hset(
             self.status_key(job_id),
             mapping={
@@ -619,6 +744,11 @@ return 1
                 self.source_key(job_id),
                 self.settings.archive_job_status_ttl_seconds,
             )
+            if job and self.work_lookup_enabled:
+                member = self.lookup_member(job["kind"], job["pixiv_id"], job_id)
+                pipe.zadd(self.work_lookup_key, {member: 0})
+                pipe.zadd(self.work_lookup_expiry, {
+                    member: time.time() + self.settings.archive_job_status_ttl_seconds})
             await pipe.execute()
         await self._move_status(job_id, status)
 
@@ -644,7 +774,24 @@ return {count, paused and 1 or 0}
         """Upgrade existing active hashes without overwriting a newer dedupe owner."""
         script = """
 local status = redis.call('HGET', KEYS[1], 'status')
-if status ~= 'queued' and status ~= 'running' and status ~= 'finalizing' and status ~= 'retry_wait' then return 0 end
+if not status then return 0 end
+redis.call('ZADD', KEYS[4], 0, ARGV[2])
+if status ~= 'queued' and status ~= 'running' and status ~= 'finalizing' and status ~= 'retry_wait' then
+    local ttl = redis.call('PTTL', KEYS[1])
+    if ttl == -1 then
+        -- Repair an interrupted terminal bookkeeping step, without replaying it.
+        redis.call('EXPIRE', KEYS[1], ARGV[3])
+        redis.call('EXPIRE', KEYS[2], ARGV[3])
+        ttl = tonumber(ARGV[3]) * 1000
+    end
+    if ttl > 0 then
+        local t = redis.call('TIME')
+        redis.call('ZADD', KEYS[5], tonumber(t[1]) + tonumber(t[2])/1000000 + ttl/1000, ARGV[2])
+    end
+    if redis.call('GET', KEYS[3]) == ARGV[1] then redis.call('DEL', KEYS[3]) end
+    return 0
+end
+redis.call('ZREM', KEYS[5], ARGV[2])
 redis.call('PERSIST', KEYS[1])
 redis.call('PERSIST', KEYS[2])
 local owner = redis.call('GET', KEYS[3])
@@ -670,9 +817,11 @@ return 1
                     rows = await pipe.execute()
                 async with self.redis.pipeline(transaction=False) as pipe:
                     for (key, jid), (status, kind, wid) in zip(batch, rows):
-                        if status in ACTIVE_STATUSES and kind in {"novel", "illust", "manga", "ugoira"} and str(wid).isdigit():
-                            pipe.eval(script, 3, key, self.source_key(jid),
-                                      self.dedupe_key(WorkType(kind), int(wid)), jid)
+                        if status in JOB_STATUSES and kind in {"novel", "illust", "manga", "ugoira"} and str(wid).isdigit():
+                            pipe.eval(script, 5, key, self.source_key(jid),
+                                      self.dedupe_key(WorkType(kind), int(wid)),
+                                      self.work_lookup_key, self.work_lookup_expiry, jid,
+                                      self.lookup_member(kind, wid, jid), self.settings.archive_job_status_ttl_seconds)
                     protected += sum(int(result) for result in await pipe.execute())
                 scanned += len(batch)
             now = time.monotonic()
@@ -682,6 +831,7 @@ return 1
                 last_report = now
             if not cursor:
                 break
+        await self.redis.set(self.work_lookup_ready, "1")
         logger.info("archive_queue_protection_completed", extra={
             "count": scanned, "queued": protected, "duration_ms": round((time.monotonic()-started)*1000, 2)})
         return protected

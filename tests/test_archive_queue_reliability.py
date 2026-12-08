@@ -212,3 +212,56 @@ async def test_resource_recheck_pins_original_primary_identity(queue):
     other = await queue.enqueue(WorkType.NOVEL, 88102, primary_user_id="99")
     assert other["job_id"] != pinned["job_id"]
     assert (await queue.get(pinned["job_id"]))["required_user_id"] == "42"
+
+
+@pytest.mark.asyncio
+async def test_media_worker_never_consumes_archive_priority(queue):
+    from app.services.media_jobs import MediaJobQueue
+    media = MediaJobQueue(queue.redis)
+    assert media.priority_stream != queue.priority_stream
+    job = await queue.enqueue(WorkType.NOVEL, 12345, priority="manual")
+    local = await media.enqueue_preview(12345, 1)
+    message, jid = await media.read_one("media-worker", block_ms=1)
+    assert jid == local["job_id"]
+    await media.ack(message)
+    assert await queue.redis.xlen(queue.priority_stream) == 1
+    message, jid = await queue.read_one("archive-worker", block_ms=1)
+    assert jid == job["job_id"]
+
+
+@pytest.mark.asyncio
+async def test_exact_work_lookup_includes_namespaces_and_legacy_records(queue):
+    novel = await queue.enqueue(WorkType.NOVEL, 9007199254740993)
+    illust = await queue.enqueue(WorkType.MANGA, 9007199254740993)
+    await queue.mark_succeeded(novel["job_id"], {})
+    await queue.enqueue(WorkType.NOVEL, 9007199254740994)
+    await queue.redis.delete(queue.work_lookup_key, queue.work_lookup_ready)
+    assert not (await queue.search_jobs("9007199254740993"))["search_index_ready"]
+    await queue.protect_legacy_active()
+    found = await queue.search_jobs("9007199254740993")
+    assert found["search_index_ready"]
+    assert {j["job_id"] for j in found["items"]} == {novel["job_id"], illust["job_id"]}
+    assert (await queue.search_jobs(novel["job_id"]))["items"][0]["status"] == "succeeded"
+    assert len((await queue.search_jobs("9007199254740993", status="queued"))["items"]) == 1
+    await queue.redis.delete(queue.status_key(novel["job_id"]))
+    assert len((await queue.search_jobs("9007199254740993"))["items"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupted_pending_is_reclaimed_not_implicitly_successful(queue, monkeypatch):
+    monkeypatch.setattr(queue.settings, "archive_job_claim_idle_ms", 1)
+    job = await queue.enqueue(WorkType.NOVEL, 992112, priority="manual")
+    message, jid = await queue.read_one("old-worker", block_ms=1)
+    await queue.mark_running(jid, "old-worker")
+    # Simulate abrupt process death: no ack, no success, no heartbeat.
+    await asyncio.sleep(.02)
+    recovered_message, recovered_id = await queue.read_one("new-worker", block_ms=1)
+    assert recovered_message == message and recovered_id == job["job_id"]
+    recovered = await queue.mark_running(recovered_id, "new-worker")
+    assert recovered["status"] == "running" and recovered["attempts"] == 2
+    await queue.mark_succeeded(recovered_id, {"source": "remote-created"})
+    assert (await queue.get(recovered_id))["status"] == "succeeded"
+    assert await queue.redis.zscore(queue.status_index_key("running"), recovered_id) is None
+    assert await queue.redis.zscore(queue.status_index_key("succeeded"), recovered_id) is not None
+    await queue.ack(recovered_message)
+    assert await queue.redis.xlen(queue.priority_stream) == 0

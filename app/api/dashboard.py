@@ -255,9 +255,10 @@ async def dashboard_sync_queue(status: SyncState | None = None,
 async def dashboard_archive_queue(status: QueueState | None = None,
                                   page: int = Query(1, ge=1, le=1000000),
                                   page_size: int = Query(30, ge=1, le=100),
+                                  lookup: str | None = Query(None, pattern=r"^(?:[1-9][0-9]{0,19}|[0-9a-fA-F]{32})$"),
                                   session: AsyncSession = Depends(get_session)):
     settings = get_settings()
-    data = await ArchiveJobQueue(get_redis()).list_jobs(status=status, page=page, page_size=page_size)
+    data = await ArchiveJobQueue(get_redis()).list_jobs(status=status, page=page, page_size=page_size, lookup=lookup)
     items = [_queue_summary(j) for j in data["items"]]
     identities = {(j["kind"], j["pixiv_id"]) for j in items}
     works = {}
@@ -277,6 +278,7 @@ async def dashboard_archive_queue(status: QueueState | None = None,
             job.pop(field, None)
         job["sources"] = [sources[sid] for sid in job.get("source_ids", []) if sid in sources]
     return {"items": items, "pagination": data["pagination"],
+            **{key: data[key] for key in ("search_index_ready", "search_limited") if key in data},
             "retention_seconds": settings.archive_job_status_ttl_seconds}
 
 

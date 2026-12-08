@@ -19,6 +19,8 @@ class MediaJobQueue(ArchiveJobQueue):
         settings = get_settings()
         prefix = settings.media_job_prefix.rstrip(":")
         self.stream = f"{prefix}:jobs"
+        self.priority_stream = self.stream + ":priority"
+        self.work_lookup_enabled = False
         self.group = f"{prefix}:workers"
         self.status_prefix = f"{prefix}:job:"
         self.dedupe_prefix = f"{prefix}:dedupe:"

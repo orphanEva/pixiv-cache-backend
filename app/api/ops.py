@@ -45,12 +45,14 @@ async def list_ops_jobs(
     status_filter: ArchiveJobStatus | None = Query(None, alias="status"),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
+    lookup: str | None = Query(None, pattern=r"^(?:[1-9][0-9]{0,19}|[0-9a-fA-F]{32})$"),
 ):
     """分页查询归档任务，常用于筛选 retry_wait 或 dead 任务。"""
     return await archive_queue().list_jobs(
         status=status_filter,
         page=page,
         page_size=page_size,
+        lookup=lookup,
     )
 
 
