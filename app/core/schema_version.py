@@ -55,3 +55,15 @@ async def ensure_author_graph_schema(engine: AsyncEngine) -> None:
             "Existing v9 database requires sql/upgrades/v9_followed_authors.sql "
             "and sql/upgrades/v9_author_graph.sql before starting the unified service."
         ) from exc
+
+
+async def ensure_resource_status_schema(engine: AsyncEngine) -> None:
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT resource_type, resource_id, scope, status, failure_count, "
+                                    "missing_count, next_check_at, last_queued_at, series_refs "
+                                    "FROM pixiv_resource_status LIMIT 0"))
+    except Exception as exc:
+        raise SchemaVersionError(
+            "RESOURCE_STATUS_ENABLED requires manual sql/upgrades/v9_resource_status.sql"
+        ) from exc

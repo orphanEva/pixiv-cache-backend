@@ -363,3 +363,31 @@ class AccountMigrationItem(Base):
         CheckConstraint("kind IN ('illust','novel','series_manga','series_novel')", name="chk_account_item_kind"),
         CheckConstraint("status IN ('pending','running','succeeded','failed','skipped')", name="chk_account_item_status"),
     )
+
+
+class ResourceStatus(Base):
+    """Durable account-context observations, including never-archived IDs."""
+    __tablename__ = "pixiv_resource_status"
+    resource_type: Mapped[str] = mapped_column(String(20), primary_key=True)
+    resource_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    missing_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    first_failed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_failed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_queued_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error_type: Mapped[str | None] = mapped_column(String(64))
+    title: Mapped[str | None] = mapped_column(String(255))
+    author_id: Mapped[str | None] = mapped_column(String(32))
+    author_name: Mapped[str | None] = mapped_column(String(128))
+    source_ids: Mapped[list | None] = mapped_column(JSON)
+    series_refs: Mapped[list | None] = mapped_column(JSON)
+    archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    __table_args__ = (
+        Index("idx_resource_due", "scope", "status", "next_check_at"),
+        Index("idx_resource_last_failed", "last_failed_at"),
+    )

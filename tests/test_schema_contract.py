@@ -18,6 +18,7 @@ def test_archive_schema_contract():
         "work_tag_relation",
         "sync_sources",
         "author_relations",
+        "pixiv_resource_status",
         "work_sources",
         "account_migration_state",
         "account_migration_runs",

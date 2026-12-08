@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     pixiv_web_locale: str = "zh-CN"
 
     api_key: str = ""
+    resource_status_enabled: bool = False
+    resource_missing_first_seconds: int = Field(default=86400, ge=3600)
+    resource_missing_second_seconds: int = Field(default=604800, ge=3600)
+    resource_long_retry_seconds: int = Field(default=2592000, ge=3600)
+    resource_recheck_batch_size: int = Field(default=5, ge=1, le=50)
     remote_check_ttl_seconds: int = 21600
     pixiv_deep_image_check: bool = False
     pixiv_image_resume_enabled: bool = False

@@ -243,3 +243,29 @@ CREATE TABLE account_migration_items (
   CONSTRAINT chk_account_item_kind CHECK (kind IN ('illust','novel','series_manga','series_novel')),
   CONSTRAINT chk_account_item_status CHECK (status IN ('pending','running','succeeded','failed','skipped'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='迁移项目的重试、幂等与失败记录';
+
+
+CREATE TABLE pixiv_resource_status (
+  resource_type VARCHAR(20) NOT NULL COMMENT '资源类型：作者、小说、插画或合集',
+  resource_id VARCHAR(32) NOT NULL COMMENT '远端资源 ID',
+  scope VARCHAR(64) NOT NULL COMMENT '观察所属的账号执行范围',
+  status VARCHAR(24) NOT NULL COMMENT '疑似不存在、受限、长期不可用或恢复',
+  failure_count INT NOT NULL DEFAULT 0 COMMENT '连续有效失败检查次数',
+  missing_count INT NOT NULL DEFAULT 0 COMMENT '连续间隔检查仍不存在次数',
+  first_failed_at DATETIME NOT NULL COMMENT '首次观察失败时间',
+  last_failed_at DATETIME NOT NULL COMMENT '最近失败时间',
+  last_checked_at DATETIME NOT NULL COMMENT '最近实际检查时间',
+  last_seen_at DATETIME NULL COMMENT '最近成功观察时间',
+  next_check_at DATETIME NULL COMMENT '允许下次检查时间',
+  last_queued_at DATETIME NULL COMMENT '最近自动复查投递时间',
+  last_error_type VARCHAR(64) NULL COMMENT '安全异常类别',
+  title VARCHAR(255) NULL COMMENT '最后已知标题',
+  author_id VARCHAR(32) NULL COMMENT '最后已知作者 ID',
+  author_name VARCHAR(128) NULL COMMENT '最后已知作者名称',
+  source_ids JSON NULL COMMENT '观察到的同步来源 ID 清单',
+  series_refs JSON NULL COMMENT '最后已知的合集关系',
+  archived BOOLEAN NOT NULL DEFAULT FALSE COMMENT '是否已保存过本地资源',
+  PRIMARY KEY (resource_type, resource_id, scope),
+  KEY idx_resource_due (scope,status,next_check_at),
+  KEY idx_resource_last_failed (last_failed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='远端资源失效和恢复的持久化观察记录';

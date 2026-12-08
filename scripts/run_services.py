@@ -71,13 +71,15 @@ def main() -> int:
     try:
         from app.core.config import get_settings
         if get_settings().schema_check_on_startup:
-            from app.core.schema_version import ensure_schema_version, ensure_author_graph_schema
+            from app.core.schema_version import ensure_schema_version, ensure_author_graph_schema, ensure_resource_status_schema
             from app.db.session import engine
 
             async def preflight():
                 try:
                     await ensure_schema_version(engine)
                     await ensure_author_graph_schema(engine)
+                    if get_settings().resource_status_enabled:
+                        await ensure_resource_status_schema(engine)
                 finally:
                     await engine.dispose()
 
