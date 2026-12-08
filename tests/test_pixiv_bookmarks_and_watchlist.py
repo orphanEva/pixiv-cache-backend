@@ -17,6 +17,10 @@ class Limiter:
         self.waits += 1
     async def penalize(self, retry_after=None):
         self.penalties.append(retry_after)
+    async def check_auth_cooldown(self):
+        pass
+    async def mark_auth_failure(self):
+        pass
 
 
 @pytest.mark.asyncio

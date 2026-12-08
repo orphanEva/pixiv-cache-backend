@@ -40,6 +40,14 @@ class PixivUnavailableError(PixivRemoteError):
     status_code = 503
 
 
+class PixivAuthenticationError(PixivAuthError):
+    """Credential or configured identity failure, not a work denial."""
+
+
+class PixivAuthenticationUnavailableError(PixivUnavailableError):
+    """Authentication infrastructure unavailable, not a work-level error."""
+
+
 class ArchiveStorageError(PixivRemoteError):
     """本地归档存储不可写或剩余空间不足。"""
 
