@@ -150,6 +150,14 @@ class SyncWorker:
             return
         self._last_recheck_schedule = now
         try:
+            if self.settings.resource_status_enabled:
+                from app.services.resource_status import ResourceLedger, scope_for
+                from app.services.archive_jobs import ArchiveJobQueue
+                async with MaintenanceWriter(self.redis), SessionLocal() as session:
+                    count = await ResourceLedger(session).schedule_due_works(
+                        ArchiveJobQueue(self.redis), scope_for(self.client))
+                    if count:
+                        logger.info("resource_recheck_queued", extra={"count": count})
             async with SessionLocal() as session:
                 await RemoteRecheckService(session, self.redis).schedule()
         except Exception as exc:

@@ -197,6 +197,7 @@ return #ids
         source_ids: Iterable[int] | None = None,
         display_metadata: dict[str, str] | None = None,
         priority: str = "normal",
+        primary_user_id: str | None = None,
     ) -> dict[str, Any]:
         """创建归档任务；同一作品已有活动任务时合并来源并返回原任务。"""
         if priority not in {"manual", "normal"}:
@@ -227,6 +228,10 @@ return #ids
             "dead_reason": "",
             "result": "",
         }
+        if primary_user_id is not None:
+            if not str(primary_user_id).isdigit() or int(primary_user_id) <= 0:
+                raise ValueError("Invalid pinned primary account")
+            mapping.update(primary_only="1", required_account="0", required_user_id=str(primary_user_id))
         # Optional display-only metadata; not part of identity, scheduling or rate limits.
         for field, limit in (("title", 255), ("author_name", 128), ("author_id", 32)):
             value = (display_metadata or {}).get(field)
@@ -244,7 +249,19 @@ if existing then
   local upgrading_refresh = ARGV[7] == '1' and redis.call('HGET', key, 'force_refresh') ~= '1'
   local can_merge = status == 'queued' or status == 'retry_wait' or
     (status == 'running' and not upgrading_bookmark and not upgrading_refresh)
+  if fields.required_user_id then
+    local pinned_lane = redis.call('HGET', key, 'required_account')
+    local pinned_uid = redis.call('HGET', key, 'required_user_id')
+    if status == 'running' or (pinned_lane and pinned_lane ~= '' and pinned_lane ~= '0')
+        or (pinned_uid and pinned_uid ~= '' and pinned_uid ~= fields.required_user_id) then
+      can_merge = false
+    end
+  end
   if can_merge then
+    if fields.required_user_id then
+      redis.call('HSET', key, 'primary_only', '1', 'required_account', '0',
+                 'required_user_id', fields.required_user_id)
+    end
     for _, source in ipairs(sources) do redis.call('SADD', key .. ':sources', tostring(source)) end
     for _, field in ipairs({'display_title', 'display_author_name', 'display_author_id'}) do
       if fields[field] then redis.call('HSETNX', key, field, fields[field]) end
@@ -347,6 +364,7 @@ return {ARGV[1], 0}
             source_ids=previous.get("source_ids") or [],
             display_metadata={field: previous.get("display_" + field, "") for field in ("title", "author_id", "author_name")},
             priority=previous.get("priority") or "normal",
+            primary_user_id=(previous.get("required_user_id") if str(previous.get("required_account")) == "0" else None),
         )
 
     async def retry(self, job_id: str) -> dict[str, Any] | None:

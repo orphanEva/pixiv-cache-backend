@@ -4,13 +4,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.core.config import get_settings
 from app.core.errors import PixivNotFoundError, PixivRestrictedError
-from app.models.work import PixivWork, ResourceStatus, Series, SeriesMember
+from app.models.work import PixivWork, ResourceStatus, Series, SeriesMember, WorkType
 
 KINDS = {"author", "novel", "illust", "novel_series", "manga_series"}
 WORK_KINDS = {"novel", "illust"}
@@ -162,3 +162,26 @@ class ResourceLedger:
         if row and row.status in NEGATIVE_STATES and row.next_check_at and row.next_check_at > utcnow():
             return row.next_check_at
         return None
+
+    async def schedule_due_works(self, queue, scope):
+        if not scope.startswith("primary:"):
+            return 0
+        uid = scope.split(":", 1)[1]
+        if not uid.isdigit():
+            return 0
+        now = utcnow()
+        rows = (await self.session.execute(select(ResourceStatus).where(
+            ResourceStatus.scope == scope, ResourceStatus.resource_type.in_(WORK_KINDS),
+            ResourceStatus.status.in_(NEGATIVE_STATES), ResourceStatus.next_check_at <= now,
+            or_(ResourceStatus.last_queued_at.is_(None),
+                ResourceStatus.last_queued_at <= now - timedelta(days=1)),
+        ).order_by(ResourceStatus.next_check_at, ResourceStatus.resource_type, ResourceStatus.resource_id)
+          .limit(self.settings.resource_recheck_batch_size).with_for_update(skip_locked=True))).scalars().all()
+        for row in rows:
+            await queue.enqueue(WorkType(row.resource_type), int(row.resource_id),
+                force_refresh=True, bookmark_if_missing=False, primary_user_id=uid,
+                source_ids=row.source_ids or [], display_metadata={
+                    "title": row.title, "author_id": row.author_id, "author_name": row.author_name})
+            row.last_queued_at = now
+        await self.session.commit()
+        return len(rows)

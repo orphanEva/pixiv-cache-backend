@@ -46,6 +46,7 @@ class SourceSyncService:
         # Save identity before rollback can expire ORM attributes.
         source_id = source.id
         target = source_target(source) if self.settings.resource_status_enabled else None
+        self._author_observed_success = False
         if target and not full:
             until = await ResourceLedger(self.session).cooldown_until(*target, scope_for(self.client))
             if until is not None:
@@ -164,6 +165,8 @@ class SourceSyncService:
                 source.frontier_json = next_frontier
                 source.scan_state_json = None
                 source.last_success_at = now_utc()
+                if target and target[0] == "author" and self._author_observed_success:
+                    await ResourceLedger(self.session).recovered(*target, scope_for(self.client))
                 delay = max(self.settings.author_sync_ttl_seconds if source.source_type == SyncSourceType.AUTHOR else 60,
                             int(source.interval_seconds))
             else:
@@ -629,8 +632,7 @@ class SourceSyncService:
                 exc.resource_target = source_target(source)
             raise
         if self.settings.resource_status_enabled and page.items and source_target(source):
-            await ResourceLedger(self.session).recovered(
-                *source_target(source), scope_for(self.client))
+            self._author_observed_success = True
         return page
 
     async def _scan(

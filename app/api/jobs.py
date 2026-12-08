@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from app.core.redis_client import get_redis
 from app.core.config import get_settings
 from app.core.errors import PixivRemoteError
+from app.services.resource_status import ResourceLedger, scope_for
 from app.db.session import get_session
 from app.api.routes import get_client
 from app.clients.pixivpy_client import PixivPyClient
@@ -31,6 +32,14 @@ ArchiveJobStatus = Literal[
     "failed",
     "dead",
 ]
+
+
+async def _persist_series_failure(session, client, exc):
+    target = getattr(exc, "resource_target", None)
+    if get_settings().resource_status_enabled and target:
+        await session.rollback()
+        await ResourceLedger(session).failure(*target, scope_for(client), exc)
+        await session.commit()
 
 
 def queue() -> ArchiveJobQueue:
@@ -56,6 +65,7 @@ async def enqueue_series_archive(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except PixivRemoteError as exc:
+        await _persist_series_failure(session, client, exc)
         # Pixiv 已识别的 404/403/401/503 应原样返回客户端，避免误报服务器故障。
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -93,6 +103,7 @@ async def enqueue_archive_job(
                 # 明确的结构/完整性错误不允许误报为“全集已下载”。
                 raise HTTPException(422, str(exc)) from exc
             except PixivRemoteError as exc:
+                await _persist_series_failure(session, client, exc)
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return await queue().enqueue(kind, pixiv_id, force_refresh=force_refresh,
         bookmark_if_missing=bookmark_if_missing and get_settings().pixiv_auto_bookmark_on_api_download,

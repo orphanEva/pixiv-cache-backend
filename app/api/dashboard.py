@@ -352,3 +352,86 @@ async def recover_local_archive_jobs(limit: int = Query(50, ge=1, le=100),
 async def archive_storage_pressure():
     from app.storage.local_storage import LocalStorage
     return await asyncio.to_thread(LocalStorage().space_status)
+
+
+@router.get("/api/dashboard/resources")
+async def resource_status_list(
+    kind: Literal["author", "novel", "illust", "novel_series", "manga_series"] | None = None,
+    state: Literal["suspected_missing", "long_unavailable", "restricted", "recovered"] | None = None,
+    q: str | None = Query(None, max_length=128),
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
+    session: AsyncSession = Depends(get_session),
+):
+    from sqlalchemy import or_
+    from app.models.work import ResourceStatus
+    settings = get_settings()
+    if not settings.resource_status_enabled:
+        return {"enabled": False, "items": [], "counts": {}, "pagination": {"total": 0, "pages": 0}}
+    R = ResourceStatus
+    counts = dict((await session.execute(select(R.status, func.count()).group_by(R.status))).all())
+    stmt = select(R)
+    if kind:
+        stmt = stmt.where(R.resource_type == kind)
+    if state:
+        stmt = stmt.where(R.status == state)
+    if q:
+        stmt = stmt.where(or_(R.resource_id == q, R.author_id == q,
+            R.title.contains(q, autoescape=True), R.author_name.contains(q, autoescape=True)))
+    total = (await session.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+    rows = (await session.execute(stmt.order_by(R.last_failed_at.desc(), R.resource_type, R.resource_id, R.scope)
+            .offset((page-1)*page_size).limit(page_size))).scalars().all()
+    uid = settings.pixiv_primary_user_id.strip()
+    fields = ("resource_type", "resource_id", "scope", "status", "failure_count", "missing_count",
+        "first_failed_at", "last_failed_at", "last_checked_at", "last_seen_at", "next_check_at",
+        "last_queued_at", "last_error_type", "title", "author_id", "author_name",
+        "source_ids", "series_refs", "archived")
+    return {"enabled": True, "counts": counts, "items": [
+        {**{field: getattr(row, field) for field in fields},
+         "can_recheck": bool(uid and uid.isdigit() and row.scope == "primary:" + uid
+                             and row.status != "recovered")} for row in rows],
+        "pagination": {"page": page, "page_size": page_size, "total": total,
+                       "pages": (total + page_size - 1)//page_size}}
+
+
+class ResourceRecheckRequest(BaseModel):
+    resource_type: Literal["author", "novel", "illust", "novel_series", "manga_series"]
+    resource_id: str = Field(pattern=r"^[1-9][0-9]{0,31}$")
+    scope: str = Field(max_length=64)
+
+
+@router.post("/api/dashboard/resources/recheck", status_code=202)
+async def resource_status_recheck(body: ResourceRecheckRequest, session: AsyncSession = Depends(get_session)):
+    from app.models.work import ResourceStatus, SyncSource, SyncSourceType, WorkType
+    from app.services.resource_status import utcnow
+    from app.services.sync_jobs import SyncJobQueue
+    settings = get_settings()
+    uid = settings.pixiv_primary_user_id.strip()
+    if not settings.resource_status_enabled:
+        raise HTTPException(409, "Resource status is disabled")
+    if not uid.isdigit() or body.scope != "primary:" + uid:
+        raise HTTPException(409, "Recheck requires the original configured primary identity")
+    row = (await session.execute(select(ResourceStatus).filter_by(**body.model_dump()).with_for_update())).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(404, "Resource observation not found")
+    if row.status == "recovered":
+        raise HTTPException(409, "Resource already recovered")
+    if body.resource_type in {"novel", "illust"}:
+        result = await ArchiveJobQueue(get_redis()).enqueue(
+            WorkType(body.resource_type), int(body.resource_id), force_refresh=True,
+            bookmark_if_missing=False, primary_user_id=uid, priority="manual",
+            source_ids=row.source_ids or [], display_metadata={
+                "title": row.title, "author_id": row.author_id, "author_name": row.author_name})
+    else:
+        source = (await session.execute(select(SyncSource).where(
+            SyncSource.source_type == SyncSourceType(body.resource_type),
+            SyncSource.remote_user_id == body.resource_id,
+            SyncSource.enabled.is_(True),
+        ).order_by(SyncSource.id).limit(1))).scalar_one_or_none()
+        if source is None:
+            raise HTTPException(409, "No enabled subscription for this resource")
+        result = await SyncJobQueue(get_redis()).enqueue(source.id, full=False)
+        source.next_run_at = utcnow()
+    row.next_check_at = utcnow()
+    row.last_queued_at = utcnow()
+    await session.commit()
+    return {"job_id": result["job_id"], "queued": True}
