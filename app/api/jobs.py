@@ -95,7 +95,8 @@ async def enqueue_archive_job(
             except PixivRemoteError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return await queue().enqueue(kind, pixiv_id, force_refresh=force_refresh,
-        bookmark_if_missing=bookmark_if_missing and get_settings().pixiv_auto_bookmark_on_api_download)
+        bookmark_if_missing=bookmark_if_missing and get_settings().pixiv_auto_bookmark_on_api_download,
+        priority="manual")
 
 
 @router.get("/series/{series_type}/{series_id}")

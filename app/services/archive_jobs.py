@@ -49,6 +49,8 @@ class ArchiveJobQueue:
         self.redis = redis_client
         self.settings = get_settings()
         self.stream = self.settings.archive_job_stream
+        self.priority_stream = self.stream + ':priority'
+        self._priority_streak = 0
         self.group = self.settings.archive_job_group
         self.status_prefix = self.settings.archive_job_status_prefix
         self.dedupe_prefix = self.settings.archive_job_dedupe_prefix
@@ -62,17 +64,18 @@ class ArchiveJobQueue:
         """确保 Redis Stream consumer group 已存在。"""
         if self._group_ready:
             return
-        try:
-            await self.redis.xgroup_create(
-                self.stream,
-                self.group,
-                id="0-0",
-                mkstream=True,
-            )
-        except ResponseError as exc:
-            if "BUSYGROUP" not in str(exc):
-                raise
+        for stream in (self.stream, self.priority_stream):
+            try:
+                await self.redis.xgroup_create(stream, self.group, id="0-0", mkstream=True)
+            except ResponseError as exc:
+                if "BUSYGROUP" not in str(exc):
+                    raise
         self._group_ready = True
+
+    def _stream_ref(self, stream_id: str) -> tuple[str, str]:
+        if stream_id.startswith("priority/"):
+            return self.priority_stream, stream_id[len("priority/"):]
+        return self.stream, stream_id
 
     def status_key(self, job_id: str) -> str:
         """返回任务状态 Hash 的 Redis key。"""
@@ -190,8 +193,11 @@ return #ids
         source_id: int | None = None,
         source_ids: Iterable[int] | None = None,
         display_metadata: dict[str, str] | None = None,
+        priority: str = "normal",
     ) -> dict[str, Any]:
         """创建归档任务；同一作品已有活动任务时合并来源并返回原任务。"""
+        if priority not in {"manual", "normal"}:
+            raise ValueError("Unknown archive priority")
         normalized = normalize_job_kind(kind)
         dedupe = self.dedupe_key(normalized, pixiv_id)
         sources = self._source_values(source_id, source_ids)
@@ -202,6 +208,7 @@ return #ids
         mapping = {
             "job_id": job_id,
             "status": "queued",
+            "priority": priority,
             "kind": normalized.value,
             "pixiv_id": str(pixiv_id),
             "force_refresh": "1" if force_refresh else "0",
@@ -257,7 +264,8 @@ return {ARGV[1], 0}
 """
         accepted_id, deduplicated = await self.redis.eval(
             script, 6, dedupe, self.status_key(job_id), self.source_key(job_id),
-            self.index_zset, self.status_index_key("queued"), self.stream,
+            self.index_zset, self.status_index_key("queued"),
+            self.priority_stream if priority == "manual" else self.stream,
             job_id, json.dumps(mapping), self.status_prefix,
             str(self.settings.archive_job_status_ttl_seconds),
             str(self.settings.archive_job_dedupe_ttl_seconds), json.dumps(sources),
@@ -335,6 +343,7 @@ return {ARGV[1], 0}
             bookmark_if_missing=bool(previous.get("bookmark_if_missing")),
             source_ids=previous.get("source_ids") or [],
             display_metadata={field: previous.get("display_" + field, "") for field in ("title", "author_id", "author_name")},
+            priority=previous.get("priority") or "normal",
         )
 
     async def retry(self, job_id: str) -> dict[str, Any] | None:
@@ -437,8 +446,9 @@ return 1
                 pipe.hincrby(self.status_key(job_id), 'attempts', -1)
             pipe.persist(dedupe)
             pipe.zadd(self.retry_zset, {job_id: retry_epoch})
-            pipe.xack(self.stream, self.group, stream_id)
-            pipe.xdel(self.stream, stream_id)
+            stream, message_id = self._stream_ref(stream_id)
+            pipe.xack(stream, self.group, message_id)
+            pipe.xdel(stream, message_id)
             await pipe.execute()
         await self._move_status(job_id, "retry_wait")
 
@@ -470,16 +480,19 @@ if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then
   return 0
 end
 redis.call('HSET', KEYS[2], 'status', 'queued', 'retry_at', '')
-redis.call('XADD', KEYS[3], '*', 'job_id', ARGV[1])
+local stream = KEYS[3]
+if redis.call('HGET', KEYS[2], 'priority') == 'manual' then stream = KEYS[4] end
+redis.call('XADD', stream, '*', 'job_id', ARGV[1])
 return 1
 """
         for job_id in job_ids:
             result = await self.redis.eval(
                 script,
-                3,
+                4,
                 self.retry_zset,
                 self.status_key(job_id),
                 self.stream,
+                self.priority_stream,
                 job_id,
                 repr(now),
             )
@@ -594,16 +607,16 @@ return 1
         low = min(self.settings.archive_queue_low_watermark, max(0, high - 1))
         key = self.stream + ":backpressure"
         if high == 0:
-            return {"paused": False, "backlog": int(await self.redis.xlen(self.stream)) + int(await self.redis.zcard(self.retry_zset)), "high": 0, "low": 0}
+            return {"paused": False, "backlog": int(await self.redis.xlen(self.stream)) + int(await self.redis.xlen(self.priority_stream)) + int(await self.redis.zcard(self.retry_zset)), "high": 0, "low": 0}
         script = """
-local count = redis.call('XLEN', KEYS[1]) + redis.call('ZCARD', KEYS[2])
+local count = redis.call('XLEN', KEYS[1]) + redis.call('ZCARD', KEYS[2]) + redis.call('XLEN', KEYS[4])
 local paused = redis.call('GET', KEYS[3]) == '1'
 if count >= tonumber(ARGV[1]) then paused = true
 elseif count <= tonumber(ARGV[2]) then paused = false end
 if paused then redis.call('SET', KEYS[3], '1') else redis.call('DEL', KEYS[3]) end
 return {count, paused and 1 or 0}
 """
-        count, paused = await self.redis.eval(script, 3, self.stream, self.retry_zset, key, high, low)
+        count, paused = await self.redis.eval(script, 4, self.stream, self.retry_zset, key, self.priority_stream, high, low)
         return {"paused": bool(paused), "backlog": int(count), "high": high, "low": low}
 
     async def protect_legacy_active(self) -> int:
@@ -634,90 +647,77 @@ return 1
         """返回归档队列、重试集合、DLQ 和各任务状态的统计信息。"""
         await self.ensure_group()
         await self._prune_indices()
-        pending_info = await self.redis.xpending(self.stream, self.group)
-        if isinstance(pending_info, dict):
-            pending = int(pending_info.get("pending", 0))
-        else:
-            try:
-                pending = int(pending_info[0])
-            except (TypeError, IndexError, ValueError):
-                pending = 0
+        pending = 0
+        for stream in (self.stream, self.priority_stream):
+            pending_info = await self.redis.xpending(stream, self.group)
+            if isinstance(pending_info, dict):
+                pending += int(pending_info.get("pending", 0))
+            else:
+                try:
+                    pending += int(pending_info[0])
+                except (TypeError, IndexError, ValueError):
+                    pass
         status_counts = {
             status: int(await self.redis.zcard(self.status_index_key(status)))
             for status in JOB_STATUSES
         }
         return {
-            "stream_length": int(await self.redis.xlen(self.stream)),
+            "stream_length": int(await self.redis.xlen(self.stream)) + int(await self.redis.xlen(self.priority_stream)),
+            "priority_length": int(await self.redis.xlen(self.priority_stream)),
             "pending": pending,
             "retry_wait": int(await self.redis.zcard(self.retry_zset)),
             "dead_letter_events": int(await self.redis.xlen(self.dead_stream)),
             "status_counts": status_counts,
         }
 
-    async def read_one(
-        self,
-        consumer: str,
-        *,
-        block_ms: int = 5000,
-    ) -> tuple[str, str] | None:
-        """优先认领超时 pending 消息，否则阻塞读取一条新任务。"""
+    async def read_one(self, consumer: str, *, block_ms: int = 5000) -> tuple[str, str] | None:
+        """Prefer manual work, but service one normal job after three urgent jobs."""
         await self.ensure_group()
+        order = (self.stream, self.priority_stream) if self._priority_streak >= 3 else (self.priority_stream, self.stream)
+        for stream in order:
+            item = await self._read_lane(stream, consumer)
+            if item:
+                self._priority_streak = min(3, self._priority_streak + 1) if stream == self.priority_stream else 0
+                return item
+        # Keep the wait bounded so new urgent work is noticed promptly. Reading
+        # multiple streams at once could return multiple pending entries.
+        item = await self._read_lane(self.stream, consumer, block=min(1000, max(1, block_ms)))
+        if item:
+            self._priority_streak = 0
+        return item
 
-        pending = await self.redis.xpending_range(
-            self.stream,
-            self.group,
-            min="-",
-            max="+",
-            count=1,
-            idle=self.settings.archive_job_claim_idle_ms,
-        )
+    async def _read_lane(self, stream: str, consumer: str, *, block=None):
+        pending = await self.redis.xpending_range(stream, self.group, min="-", max="+",
+            count=1, idle=self.settings.archive_job_claim_idle_ms)
+        messages = []
         if pending:
-            message_id = pending[0]["message_id"]
-            claimed = await self.redis.xclaim(
-                self.stream,
-                self.group,
-                consumer,
+            messages = await self.redis.xclaim(stream, self.group, consumer,
                 min_idle_time=self.settings.archive_job_claim_idle_ms,
-                message_ids=[message_id],
-            )
-            if claimed:
-                stream_id, fields = claimed[0]
-                job_id = fields.get("job_id")
-                if job_id:
-                    return stream_id, job_id
-
-        rows = await self.redis.xreadgroup(
-            self.group,
-            consumer,
-            streams={self.stream: ">"},
-            count=1,
-            block=block_ms,
-        )
-        if not rows:
-            return None
-        _, messages = rows[0]
+                message_ids=[pending[0]["message_id"]])
+        if not messages:
+            rows = await self.redis.xreadgroup(self.group, consumer,
+                streams={stream: ">"}, count=1, block=block)
+            messages = rows[0][1] if rows else []
         if not messages:
             return None
-        stream_id, fields = messages[0]
+        message_id, fields = messages[0]
         job_id = fields.get("job_id")
-        return (stream_id, job_id) if job_id else None
+        ref = ("priority/" + message_id) if stream == self.priority_stream else message_id
+        if not job_id:
+            await self.ack(ref)
+            return None
+        return ref, job_id
 
     async def touch(self, stream_id: str, consumer: str) -> None:
-        """刷新 pending 消息 idle 时间，避免长任务被其他 worker 抢走。"""
-        await self.redis.xclaim(
-            self.stream,
-            self.group,
-            consumer,
-            min_idle_time=0,
-            message_ids=[stream_id],
-            justid=True,
-        )
+        stream, message_id = self._stream_ref(stream_id)
+        await self.redis.xclaim(stream, self.group, consumer, min_idle_time=0,
+            message_ids=[message_id], justid=True)
 
     async def ack(self, stream_id: str) -> None:
-        """确认并删除一条已完成或已失效的 Stream 消息。"""
+        stream, message_id = self._stream_ref(stream_id)
         async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.xack(self.stream, self.group, stream_id)
-            pipe.xdel(self.stream, stream_id)
+            pipe.xack(stream, self.group, message_id)
+            pipe.xdel(stream, message_id)
             await pipe.execute()
 
     @staticmethod
@@ -745,4 +745,5 @@ return 1
                 pass
         value.pop("consumer", None)
         value.setdefault("deduplicated", False)
+        value.setdefault("priority", "normal")
         return value

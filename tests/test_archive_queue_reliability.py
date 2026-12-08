@@ -138,3 +138,17 @@ async def test_backpressure_hysteresis(queue, monkeypatch):
         await queue.mark_succeeded(job_id, {})
         await queue.ack(message)
         assert (await queue.backpressure())["paused"] is (i == 0)
+
+
+@pytest.mark.asyncio
+async def test_priority_lane_and_normal_fairness(queue):
+    normal = await queue.enqueue(WorkType.NOVEL, 994001)
+    urgent = [await queue.enqueue(WorkType.NOVEL, 994010+i, priority="manual") for i in range(4)]
+    for expected in urgent[:3] + [normal, urgent[3]]:
+        message, job_id = await queue.read_one("priority-test", block_ms=1)
+        assert job_id == expected["job_id"]
+        assert message.startswith("priority/") == (expected["priority"] == "manual")
+        await queue.mark_succeeded(job_id, {})
+        await queue.ack(message)
+    assert await queue.redis.xlen(queue.stream) == 0
+    assert await queue.redis.xlen(queue.priority_stream) == 0
