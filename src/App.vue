@@ -2,8 +2,9 @@
 import { ref, computed, onBeforeUnmount } from 'vue'
 import { api,query,setKey } from './api'
 import QueueCenter from './QueueCenter.vue'
+import ResourceCenter from './ResourceCenter.vue'
 import LibraryBrowser from './LibraryBrowser.vue'
-const nav={library:'资料库',authors:'作者',series:'合集索引',overview:'系统概览',sources:'同步来源',relations:'作者关系',queues:'任务队列',works:'归档明细',jobs:'归档任务',media:'媒体任务',ai:'AI 处理',logs:'运行日志'}
+const nav={library:'资料库',authors:'作者',series:'合集索引',overview:'系统概览',sources:'同步来源',relations:'作者关系',queues:'任务队列',resources:'失效资源',works:'归档明细',jobs:'归档任务',media:'媒体任务',ai:'AI 处理',logs:'运行日志'}
 const browserKey=ref(0)
 const password=ref(''),logged=ref(false),view=ref('library'),error=ref(''),notice=ref(''),busy=ref(false)
 const page=ref(1),q=ref(''),type=ref(''),status=ref(''),author=ref(''),series=ref(''),seriesType=ref(''),body=ref(false),component=ref('api'),level=ref('')
@@ -18,7 +19,7 @@ const baseParams=()=>({page:page.value,page_size:size,q:q.value})
 const bytes=n=>Number.isFinite(n)?(n/1073741824).toFixed(2)+' GiB':'—'
 const metrics=computed(()=>{const s=data.value?.stats??{},o=data.value?.ops??{};return [['作品',s.works_total],['小说',s.works_by_type?.novel??0],['作者',s.authors],['合集',s.series],['归档容量',bytes(s.archive_storage_bytes)],['剩余空间',bytes(o.storage?.free_bytes)],['MySQL',o.checks?.mysql?'正常':'异常'],['Redis',o.checks?.redis?'正常':'异常'],['Schema',o.schema?.actual]]})
 async function load(){
-  if(!logged.value||['queues','library'].includes(view.value))return
+  if(!logged.value||['queues','library','resources'].includes(view.value))return
   const token=++generation,v=view.value
   busy.value=true;error.value='';selected.value=[]
   try {
@@ -61,6 +62,7 @@ const taskPath=j=>(view.value==='media'?'/api/media-jobs/':'/api/ops/jobs/')+enc
 <section class="panel app-content">
 <LibraryBrowser v-if="view==='library'" :key="browserKey" :initial-author="author" :initial-type="type" :initial-series="series" :initial-series-type="seriesType"/>
 <QueueCenter v-else-if="view==='queues'" :detail="detail"/>
+<ResourceCenter v-else-if="view==='resources'"/>
 <template v-else>
 <h2>{{nav[view]}}</h2>
 <div v-if="['works','authors','series'].includes(view)" class="toolbar"><form @submit.prevent="search"><input type="search" v-model.trim="q" placeholder="搜索"><button>搜索</button></form><select v-if="view!=='authors'" v-model="type" @change="search"><option value="">全部类型</option><option v-for="t in typeOptions" :key="t">{{t}}</option></select><label v-if="view==='works'"><input type="checkbox" v-model="body" @change="search">正文搜索</label><button v-if="author||series" @click="go('works')">清除作者/合集筛选</button></div>
