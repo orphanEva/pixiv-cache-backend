@@ -1010,3 +1010,28 @@ async def test_browse_mixed_namespace_mysql():
             await session.execute(delete(PixivWork).where(PixivWork.author_id == aid))
             await session.execute(delete(Series).where(Series.type == "manga", Series.id == sid))
             await session.commit()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_resource_ledger_concurrent_observations_mysql():
+    import asyncio
+    from app.models.work import ResourceStatus
+    from app.core.errors import PixivNotFoundError
+    from app.services.resource_status import ResourceLedger
+    rid = "987652990"
+    async def record(source_id):
+        async with SessionLocal() as session:
+            row = await ResourceLedger(session).failure("novel", rid, "primary:42",
+                PixivNotFoundError("missing"), metadata={"source_ids": [source_id]})
+            await session.commit()
+            return row.failure_count
+    try:
+        assert await asyncio.gather(record(1), record(2)) == [1, 1]
+        async with SessionLocal() as session:
+            row = await session.get(ResourceStatus, ("novel", rid, "primary:42"))
+            assert row.source_ids == [1, 2] and row.missing_count == 1
+    finally:
+        async with SessionLocal() as session:
+            await session.execute(delete(ResourceStatus).where(ResourceStatus.resource_id == rid))
+            await session.commit()
+        await close_redis()

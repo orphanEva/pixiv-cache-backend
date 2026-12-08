@@ -207,7 +207,8 @@ class SourceSyncService:
                 observed = getattr(exc, "resource_target", None)
                 if self.settings.resource_status_enabled and observed:
                     record = await ResourceLedger(self.session).failure(
-                        *observed, scope_for(self.client), exc, metadata={"source_ids": [source_id]})
+                        *observed, scope_for(self.client), exc, metadata={"source_ids": [source_id],
+                            "last_seen_at": source.last_success_at if observed == target else None})
                     if record is not None and observed == target and record.next_check_at is not None:
                         source.next_run_at = record.next_check_at
                 await self.session.commit()

@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_settings
 from app.models.work import (
     Base, CurrentFile, PixivAsset, PixivVersion, PixivWork, Series,
-    SeriesMember, SyncSource, SyncSourceType, Tag, WorkSource,
+    SeriesMember, SyncSource, SyncSourceType, Tag, WorkSource, ResourceStatus,
     WorkTagRelation, WorkType, normalize_work_kind, work_identity,
 )
 from app.repositories.work_repository import WorkRepository
@@ -82,7 +82,7 @@ async def archive(monkeypatch, tmp_path):
     monkeypatch.setattr(LocalStorage, "_write_images", write_images)
     tables = [model.__table__ for model in (
         Series, SeriesMember, Tag, PixivWork, PixivVersion, PixivAsset,
-        CurrentFile, WorkTagRelation, SyncSource, WorkSource,
+        CurrentFile, WorkTagRelation, SyncSource, WorkSource, ResourceStatus,
     )]
     # Production uses MySQL. Preserve real keys/FKs and adapt only SQLite types.
     for table in tables:

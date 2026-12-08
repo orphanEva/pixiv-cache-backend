@@ -111,6 +111,8 @@ class ResourceLedger:
         ids = {int(v) for v in (row.source_ids or []) if str(v).isdigit()}
         ids.update(int(v) for v in metadata.get("source_ids", []) if str(v).isdigit() and int(v) > 0)
         row.source_ids = sorted(ids)
+        if metadata.get("last_seen_at") is not None:
+            row.last_seen_at = max(filter(None, (row.last_seen_at, metadata["last_seen_at"])))
         if kind in WORK_KINDS:
             work = await self.session.get(PixivWork, (kind, rid))
             if work is not None:
@@ -118,6 +120,9 @@ class ResourceLedger:
                 row.title = work.title or row.title
                 row.author_id = work.author_id or row.author_id
                 row.author_name = work.author_name or row.author_name
+                seen = work.last_checked_at if work.status.value == "active" else work.cached_at
+                if seen is not None:
+                    row.last_seen_at = max(filter(None, (row.last_seen_at, seen)))
             series_type = "novel" if kind == "novel" else "manga"
             refs = set(row.series_refs or [])
             if work is not None and work.series_id:

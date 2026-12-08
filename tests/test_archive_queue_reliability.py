@@ -200,3 +200,15 @@ async def test_batched_sync_protection_preserves_active_ttl(queue):
     assert await queue.redis.ttl(sync.status_key(active["job_id"])) == -1
     assert await queue.redis.ttl(sync.dedupe_key(91)) == -1
     assert await queue.redis.ttl(sync.status_key(terminal["job_id"])) > 0
+
+
+@pytest.mark.asyncio
+async def test_resource_recheck_pins_original_primary_identity(queue):
+    original = await queue.enqueue(WorkType.NOVEL, 88102, source_id=1)
+    pinned = await queue.enqueue(WorkType.NOVEL, 88102, primary_user_id="42")
+    assert pinned["job_id"] == original["job_id"]
+    assert pinned["primary_only"] == "1"
+    assert pinned["required_account"] == "0" and pinned["required_user_id"] == "42"
+    other = await queue.enqueue(WorkType.NOVEL, 88102, primary_user_id="99")
+    assert other["job_id"] != pinned["job_id"]
+    assert (await queue.get(pinned["job_id"]))["required_user_id"] == "42"
