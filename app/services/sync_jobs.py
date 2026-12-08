@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -9,6 +11,9 @@ from typing import Any
 from redis.exceptions import ResponseError
 
 from app.core.config import get_settings
+
+
+logger = logging.getLogger(__name__)
 
 
 def utc_iso() -> str:
@@ -94,15 +99,35 @@ if owner == ARGV[1] then redis.call('PERSIST', KEYS[2])
 elseif not owner then redis.call('SET', KEYS[2], ARGV[1], 'NX') end
 return 1
 """
-        count = 0
-        async for key in self.redis.scan_iter(match=self.status_prefix + "*", count=200):
-            job_id = key[len(self.status_prefix):]
-            if len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
-                continue
-            job = await self.get(job_id)
-            if job and job.get("status") in {"queued", "running"}:
-                count += int(await self.redis.eval(script, 2, key,
-                    self.dedupe_key(job["source_id"]), job_id))
+        count = scanned = cursor = 0
+        started = last_report = time.monotonic()
+        logger.info("sync_queue_protection_started")
+        while True:
+            cursor, keys = await self.redis.scan(cursor=cursor, match=self.status_prefix + "*", count=500)
+            valid = [(key, key[len(self.status_prefix):]) for key in keys]
+            valid = [(key, jid) for key, jid in valid if len(jid) == 32
+                     and all(c in "0123456789abcdef" for c in jid)]
+            for offset in range(0, len(valid), 500):
+                batch = valid[offset:offset + 500]
+                async with self.redis.pipeline(transaction=False) as pipe:
+                    for key, _ in batch:
+                        pipe.hmget(key, "status", "source_id")
+                    rows = await pipe.execute()
+                async with self.redis.pipeline(transaction=False) as pipe:
+                    for (key, jid), (status, sid) in zip(batch, rows):
+                        if status in {"queued", "running"} and str(sid).isdigit():
+                            pipe.eval(script, 2, key, self.dedupe_key(int(sid)), jid)
+                    count += sum(int(result) for result in await pipe.execute())
+                scanned += len(batch)
+            now = time.monotonic()
+            if now - last_report >= 5:
+                logger.info("sync_queue_protection_progress", extra={
+                    "count": scanned, "queued": count, "duration_ms": round((now-started)*1000, 2)})
+                last_report = now
+            if not cursor:
+                break
+        logger.info("sync_queue_protection_completed", extra={
+            "count": scanned, "queued": count, "duration_ms": round((time.monotonic()-started)*1000, 2)})
         return count
 
     async def get(self, job_id: str) -> dict[str, Any] | None:

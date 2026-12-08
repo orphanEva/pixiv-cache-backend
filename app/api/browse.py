@@ -3,7 +3,7 @@ from math import ceil
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, case, exists, func, literal, or_, select, tuple_, union_all
+from sqlalchemy import String, and_, case, cast, exists, func, literal, or_, select, tuple_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -22,7 +22,10 @@ def pagination(page, page_size, total):
 def group_query(kind=None, q=None, author_id=None, tag=None, grouping="all", search_text=False):
     grouped = W.series_id.is_not(None)
     entity = case((grouped, literal("series")), else_=literal("work"))
-    namespace = case((grouped, W.series_type), else_=W.work_kind)
+    # The two source columns have different ENUM domains (novel/manga vs
+    # novel/illust). Returning a plain string avoids enum result processing
+    # rejecting a valid standalone illustration on MySQL.
+    namespace = cast(case((grouped, W.series_type), else_=W.work_kind), String(16))
     identifier = case((grouped, W.series_id), else_=W.id)
     conditions = []
     if kind:

@@ -978,3 +978,35 @@ async def test_parallel_archives_share_new_tag_and_series_without_duplicate_rows
             await session.commit()
         settings.storage_root, settings.remote_check_ttl_seconds = old_root, old_ttl
         await close_redis()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_browse_mixed_namespace_mysql():
+    """MySQL ENUM result processor must accept standalone illustrations."""
+    from app.api.browse import browse
+    aid = "987652901"
+    wid = "987652902"
+    sid = "987652903"
+    async with SessionLocal() as session:
+        try:
+            session.add(Series(type="manga", id=sid, title="manga", author_id=aid, author_name="regression"))
+            await session.flush()
+            for kind, typ, series_id in (("illust", WorkType.ILLUST, None),
+                                        ("novel", WorkType.NOVEL, None)):
+                session.add(PixivWork(work_kind=kind, id=wid, work_type=typ,
+                    title="standalone", author_id=aid, author_name="regression",
+                    status=WorkStatus.ACTIVE, version_token="a"*64))
+            session.add(PixivWork(work_kind="illust", id="987652904", work_type=WorkType.MANGA,
+                series_type="manga", series_id=sid, title="manga chapter",
+                author_id=aid, author_name="regression", status=WorkStatus.ACTIVE, version_token="b"*64))
+            await session.commit()
+            result = await browse(page=1, page_size=20, kind=None, q=None,
+                author_id=aid, tag=None, grouping="all", search_text=False, session=session)
+            assert {(item["entity"], item["namespace"]) for item in result["items"]} == {
+                ("work", "illust"), ("work", "novel"), ("series", "manga")}
+            assert result["pagination"]["total"] == 3
+        finally:
+            await session.rollback()
+            await session.execute(delete(PixivWork).where(PixivWork.author_id == aid))
+            await session.execute(delete(Series).where(Series.type == "manga", Series.id == sid))
+            await session.commit()

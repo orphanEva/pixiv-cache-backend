@@ -41,3 +41,11 @@ async def test_grouped_pagination_and_search_keep_namespaces(archive):
         ordered = [x["series_order"] for x in result["items"] if x["series_order"] is not None]
         assert ordered == sorted(ordered)
         assert all(x["pixiv_id"] != "702" or not x["archived"] for x in result["items"])
+
+
+def test_browse_namespace_uses_string_not_series_enum():
+    from sqlalchemy import Enum, String
+    from app.api.browse import group_query
+    column = group_query().subquery().c.namespace
+    assert isinstance(column.type, String)
+    assert not isinstance(column.type, Enum)

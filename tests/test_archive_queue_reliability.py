@@ -169,3 +169,34 @@ async def test_local_dead_recovery_excludes_remote_errors(queue):
     assert result["replayed"] == 1
     assert (await queue.get(first["job_id"]))["recovered_to"] == result["job_ids"][0]
     assert not (await queue.recover_local_failures(dry_run=True, limit=100))["jobs"]
+
+
+@pytest.mark.asyncio
+async def test_batched_legacy_protection_preserves_active_and_terminal_ttl(queue):
+    active = await queue.enqueue(WorkType.ILLUST, 881, source_id=9)
+    terminal = await queue.enqueue(WorkType.NOVEL, 882)
+    await queue.mark_succeeded(terminal["job_id"], {})
+    await queue.redis.expire(queue.status_key(active["job_id"]), 60)
+    await queue.redis.expire(queue.source_key(active["job_id"]), 60)
+    await queue.redis.expire(queue.dedupe_key(WorkType.ILLUST, 881), 60)
+    assert await queue.protect_legacy_active() == 1
+    assert await queue.redis.ttl(queue.status_key(active["job_id"])) == -1
+    assert await queue.redis.ttl(queue.source_key(active["job_id"])) == -1
+    assert await queue.redis.ttl(queue.dedupe_key(WorkType.ILLUST, 881)) == -1
+    assert await queue.redis.ttl(queue.status_key(terminal["job_id"])) > 0
+    assert await queue.protect_legacy_active() == 1
+
+
+@pytest.mark.asyncio
+async def test_batched_sync_protection_preserves_active_ttl(queue):
+    from app.services.sync_jobs import SyncJobQueue
+    sync = SyncJobQueue(queue.redis)
+    active = await sync.enqueue(91)
+    terminal = await sync.enqueue(92)
+    await sync.mark_succeeded(terminal["job_id"], {})
+    await queue.redis.expire(sync.status_key(active["job_id"]), 60)
+    await queue.redis.expire(sync.dedupe_key(91), 60)
+    assert await sync.protect_legacy_active() == 1
+    assert await queue.redis.ttl(sync.status_key(active["job_id"])) == -1
+    assert await queue.redis.ttl(sync.dedupe_key(91)) == -1
+    assert await queue.redis.ttl(sync.status_key(terminal["job_id"])) > 0

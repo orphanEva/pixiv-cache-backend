@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 import uuid
@@ -13,6 +14,8 @@ from app.core.config import get_settings
 from app.core.logging import redact
 from app.models.work import WorkType
 
+
+logger = logging.getLogger(__name__)
 
 JOB_STATUSES = (
     "queued",
@@ -631,16 +634,38 @@ if owner == ARGV[1] then redis.call('PERSIST', KEYS[3])
 elseif not owner and status ~= 'finalizing' then redis.call('SET', KEYS[3], ARGV[1], 'NX') end
 return 1
 """
-        protected = 0
-        async for key in self.redis.scan_iter(match=self.status_prefix + "*", count=200):
-            job_id = key[len(self.status_prefix):]
-            if len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
-                continue
-            job = await self.get(job_id)
-            if job and job.get("status") in ACTIVE_STATUSES:
-                protected += int(await self.redis.eval(
-                    script, 3, key, self.source_key(job_id),
-                    self.dedupe_key(WorkType(job["kind"]), int(job["pixiv_id"])), job_id))
+        protected = scanned = cursor = 0
+        started = last_report = time.monotonic()
+        logger.info("archive_queue_protection_started")
+        while True:
+            cursor, keys = await self.redis.scan(cursor=cursor, match=self.status_prefix + "*", count=500)
+            # SCAN COUNT is a hint. Limit pipeline size even if Redis returns
+            # more keys, and fetch only routing metadata, never work results.
+            valid = [(key, key[len(self.status_prefix):]) for key in keys]
+            valid = [(key, jid) for key, jid in valid if len(jid) == 32
+                     and all(c in "0123456789abcdef" for c in jid)]
+            for offset in range(0, len(valid), 500):
+                batch = valid[offset:offset + 500]
+                async with self.redis.pipeline(transaction=False) as pipe:
+                    for key, _ in batch:
+                        pipe.hmget(key, "status", "kind", "pixiv_id")
+                    rows = await pipe.execute()
+                async with self.redis.pipeline(transaction=False) as pipe:
+                    for (key, jid), (status, kind, wid) in zip(batch, rows):
+                        if status in ACTIVE_STATUSES and kind in {"novel", "illust", "manga", "ugoira"} and str(wid).isdigit():
+                            pipe.eval(script, 3, key, self.source_key(jid),
+                                      self.dedupe_key(WorkType(kind), int(wid)), jid)
+                    protected += sum(int(result) for result in await pipe.execute())
+                scanned += len(batch)
+            now = time.monotonic()
+            if now - last_report >= 5:
+                logger.info("archive_queue_protection_progress", extra={
+                    "count": scanned, "queued": protected, "duration_ms": round((now-started)*1000, 2)})
+                last_report = now
+            if not cursor:
+                break
+        logger.info("archive_queue_protection_completed", extra={
+            "count": scanned, "queued": protected, "duration_ms": round((time.monotonic()-started)*1000, 2)})
         return protected
 
     def account_metrics_key(self, account: str, day: str | None = None) -> str:
