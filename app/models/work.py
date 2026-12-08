@@ -377,6 +377,7 @@ class ResourceStatus(Base):
     first_failed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     last_failed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     last_checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_counted_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
     next_check_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_queued_at: Mapped[datetime | None] = mapped_column(DateTime)

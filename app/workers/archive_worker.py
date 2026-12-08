@@ -134,6 +134,19 @@ class ArchiveWorker:
         auth_failed = False
         outcome = None
         try:
+            assigned_client = client if client is not None else self.client
+            # A queued job may have been merged/pinned after dispatcher selection.
+            # Revalidate the persisted pin before any remote request.
+            pin = job.get("required_account")
+            uid = job.get("required_user_id")
+            if ((pin not in (None, "") and int(pin) != account_index)
+                    or (uid and uid != getattr(assigned_client, "expected_user_id", None))):
+                await self.queue.schedule_retry(stream_id, job_id,
+                    PixivAuthenticationUnavailableError("Assigned account unavailable"),
+                    delay_seconds=60, refund_attempt=True)
+                return False
+            if job.get("primary_only") == "1" and account_index != 0:
+                raise PrimaryArchiveRequired("Primary-only job")
             async with MaintenanceWriter(self.redis), SessionLocal() as session:
                 service = CacheService(session, client if client is not None else self.client, redis_client=self.redis)
                 if getattr(self.settings, "resource_status_enabled", False):

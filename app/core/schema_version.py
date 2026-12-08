@@ -61,7 +61,7 @@ async def ensure_resource_status_schema(engine: AsyncEngine) -> None:
     try:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT resource_type, resource_id, scope, status, failure_count, "
-                                    "missing_count, next_check_at, last_queued_at, series_refs "
+                                    "missing_count, next_check_at, last_queued_at, last_counted_at, series_refs "
                                     "FROM pixiv_resource_status LIMIT 0"))
     except Exception as exc:
         raise SchemaVersionError(

@@ -154,8 +154,9 @@ class SyncWorker:
                 from app.services.resource_status import ResourceLedger, scope_for
                 from app.services.archive_jobs import ArchiveJobQueue
                 async with MaintenanceWriter(self.redis), SessionLocal() as session:
-                    count = await ResourceLedger(session).schedule_due_works(
-                        ArchiveJobQueue(self.redis), scope_for(self.client))
+                    scope = scope_for(self.client)
+                    count = (await ResourceLedger(session).schedule_due_works(ArchiveJobQueue(self.redis), scope)
+                             if scope == "primary:" + self.settings.pixiv_primary_user_id.strip() else 0)
                     if count:
                         logger.info("resource_recheck_queued", extra={"count": count})
             async with SessionLocal() as session:

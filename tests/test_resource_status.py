@@ -94,3 +94,18 @@ async def test_author_source_backoff_preserves_subscription(archive, monkeypatch
         assert result["complete"]
         await session.refresh(row)
         assert row.status == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_manual_check_cannot_accelerate_missing_count(archive):
+    async with archive.sessions() as session:
+        ledger = ResourceLedger(session)
+        now = datetime(2026, 1, 1)
+        row = await ledger.failure("novel", 850, "primary:42", PixivNotFoundError("missing"), observed_at=now)
+        row.next_check_at = now + timedelta(minutes=1)
+        await session.commit()
+        row = await ledger.failure("novel", 850, "primary:42", PixivNotFoundError("missing"),
+                                   observed_at=now + timedelta(minutes=1))
+        await session.commit()
+        assert row.missing_count == 1
+        assert row.next_check_at == now + timedelta(days=1)

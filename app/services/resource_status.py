@@ -85,16 +85,24 @@ class ResourceLedger:
         same = previous_missing if is_missing else row.status == "restricted"
         # A batch of duplicate jobs is one observation interval, not proof of
         # repeated independent failures. Only spaced checks advance the count.
+        def interval(missing_count):
+            return (self.settings.resource_missing_first_seconds if missing_count == 1
+                    else self.settings.resource_missing_second_seconds if missing_count == 2
+                    else self.settings.resource_long_retry_seconds)
+        # A manual check can set the due date to now; it cannot manufacture
+        # another independently spaced failure observation.
+        counted = row.last_counted_at or row.last_failed_at
         advance = (not row.failure_count or not same or
-                   (not historical and row.next_check_at is not None and now >= row.next_check_at))
+                   (not historical and now >= counted + timedelta(seconds=interval(row.missing_count))))
         if advance:
             row.failure_count = row.failure_count + 1 if same else 1
             row.missing_count = row.missing_count + 1 if is_missing and previous_missing else int(is_missing)
             row.status = ("long_unavailable" if row.missing_count >= 3 else "suspected_missing") if is_missing else "restricted"
-            seconds = (self.settings.resource_missing_first_seconds if row.missing_count == 1
-                       else self.settings.resource_missing_second_seconds if row.missing_count == 2
-                       else self.settings.resource_long_retry_seconds)
-            row.next_check_at = None if historical or scope == "unknown" else now + timedelta(seconds=seconds)
+            row.last_counted_at = now
+        if not historical and scope != "unknown":
+            row.next_check_at = (row.last_counted_at or counted) + timedelta(seconds=interval(row.missing_count))
+        else:
+            row.next_check_at = None
         row.first_failed_at = min(row.first_failed_at, now)
         row.last_failed_at = now
         row.last_checked_at = now
@@ -154,7 +162,7 @@ class ResourceLedger:
             ResourceStatus.status.in_(NEGATIVE_STATES)).values(
             status="recovered", failure_count=0, missing_count=0,
             last_checked_at=now, last_seen_at=now, next_check_at=None,
-            last_queued_at=None, last_error_type=None)
+            last_queued_at=None, last_counted_at=None, last_error_type=None)
         if archived:
             stmt = stmt.values(archived=True)
         result = await self.session.execute(stmt)

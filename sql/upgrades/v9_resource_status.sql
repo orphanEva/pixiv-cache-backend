@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS pixiv_resource_status (
   first_failed_at DATETIME NOT NULL COMMENT '首次观察失败时间',
   last_failed_at DATETIME NOT NULL COMMENT '最近失败时间',
   last_checked_at DATETIME NOT NULL COMMENT '最近实际检查时间',
+  last_counted_at DATETIME NULL COMMENT '最近一次计入间隔检查的时间',
   last_seen_at DATETIME NULL COMMENT '最近成功观察时间',
   next_check_at DATETIME NULL COMMENT '允许下次检查时间',
   last_queued_at DATETIME NULL COMMENT '最近自动复查投递时间',
