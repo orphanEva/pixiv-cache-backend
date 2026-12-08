@@ -47,6 +47,32 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def session_dialect(session) -> str | None:
+    binding = session.get_bind() if hasattr(session, "get_bind") else None
+    return binding.dialect.name if binding is not None else None
+
+
+async def upsert_series_row(session: AsyncSession, values: dict, updates: dict) -> bool:
+    """Insert or update a shared series atomically; retain the row lock to commit.
+
+    On MySQL this also serializes concurrent member discovery for the same
+    series. Callers must still use current reads for pre-existing snapshots.
+    """
+    dialect = session_dialect(session)
+    if dialect in {"mysql", "mariadb"}:
+        statement = mysql_insert(Series).values(**values)
+        statement = statement.on_duplicate_key_update(**(updates or {"id": Series.id}))
+    elif dialect == "sqlite":
+        statement = sqlite_insert(Series).values(**values)
+        statement = (statement.on_conflict_do_update(
+            index_elements=["type", "id"], set_=updates
+        ) if updates else statement.on_conflict_do_nothing(index_elements=["type", "id"]))
+    else:
+        return False
+    await session.execute(statement)
+    return True
+
+
 class CacheService:
     def __init__(self, session: AsyncSession, client: PixivClient, redis_client=None):
         self.session = session
@@ -362,6 +388,25 @@ class CacheService:
         if not isinstance(series_info, dict):
             series_info = {}
         series_type = "novel" if snapshot.work_type == WorkType.NOVEL else "manga"
+        values = {
+            "id": snapshot.series_id, "type": series_type,
+            "title": str(series_info.get("title") or snapshot.title)[:255],
+            "author_id": str(snapshot.author_id or 0),
+            "author_name": (snapshot.author_name or "")[:128],
+        }
+        updates = {}
+        if series_info.get("title"):
+            updates["title"] = values["title"]
+        if series_info.get("caption") is not None:
+            updates["caption"] = series_info["caption"]
+        if snapshot.author_id:
+            updates["author_id"] = values["author_id"]
+        if snapshot.author_name:
+            updates["author_name"] = values["author_name"]
+        if series_info.get("published_total") is not None:
+            updates["published_total"] = int(series_info["published_total"])
+        if await upsert_series_row(self.session, {**values, **updates}, updates):
+            return
         series = await self.session.get(Series, {"type": series_type, "id": snapshot.series_id})
         if series is None:
             series = Series(
@@ -391,23 +436,38 @@ class CacheService:
             WorkTagRelation.work_kind == work_kind, WorkTagRelation.work_id == work_id))
         if not tags:
             return
-        # A separately committed tag dictionary survives individual work updates;
-        # relations are rebuilt transactionally against the current snapshot.
-        seen_names: set[str] = set()
-        tag_ids: set[int] = set()
+        # A consistent lock acquisition order reduces deadlocks when works share tags.
+        # Preserve the existing translation of an already registered tag.
+        names: dict[str, str | None] = {}
         for tag in tags:
             name = str(tag.get("name") or "").strip()[:128]
-            if not name or name in seen_names:
-                continue
-            seen_names.add(name)
-            tag_id = (await self.session.execute(select(Tag.id).where(Tag.name == name))).scalar_one_or_none()
+            if name and name not in names:
+                names[name] = str(tag["translated_name"])[:128] if tag.get("translated_name") else None
+        tag_ids: set[int] = set()
+        dialect = session_dialect(self.session)
+        for name in sorted(names):
+            query = select(Tag.id).where(Tag.name == name)
+            tag_id = (await self.session.execute(query)).scalar_one_or_none()
             if tag_id is None:
-                record = Tag(name=name, translated_name=(tag.get("translated_name") or None)[:128] if tag.get("translated_name") else None)
-                self.session.add(record)
-                await self.session.flush()
-                tag_id = record.id
-            # Database collations can resolve distinct Python strings to the
-            # same tag (e.g. MySQL utf8mb4_unicode_ci case/accent equivalence).
+                values = {"name": name, "translated_name": names[name]}
+                if dialect in {"mysql", "mariadb"}:
+                    statement = mysql_insert(Tag).values(**values)
+                    await self.session.execute(statement.on_duplicate_key_update(id=Tag.id))
+                    # MySQL REPEATABLE READ's old consistent snapshot can still
+                    # miss another transaction's just-committed tag. A locking
+                    # current read resolves the actual ID using DB collation.
+                    tag_id = (await self.session.execute(query.with_for_update())).scalar_one()
+                elif dialect == "sqlite":
+                    statement = sqlite_insert(Tag).values(**values).on_conflict_do_nothing(
+                        index_elements=["name"])
+                    await self.session.execute(statement)
+                    tag_id = (await self.session.execute(query)).scalar_one()
+                else:
+                    record = Tag(**values)
+                    self.session.add(record)
+                    await self.session.flush()
+                    tag_id = record.id
+            # Collation-equivalent spellings share the same database ID.
             tag_ids.add(int(tag_id))
 
         if tag_ids:

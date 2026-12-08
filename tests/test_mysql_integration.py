@@ -909,3 +909,71 @@ async def test_tag_relation_deduplicates_mysql_collation_equivalent_names():
             ))
             await session.execute(delete(Tag).where(Tag.name == label))
             await session.commit()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_parallel_archives_share_new_tag_and_series_without_duplicate_rows(tmp_path: Path):
+    """Two independent MySQL sessions start with snapshots that cannot see the shared tag/series."""
+    import asyncio
+    settings = get_settings()
+    old_root, old_ttl = settings.storage_root, settings.remote_check_ttl_seconds
+    settings.storage_root, settings.remote_check_ttl_seconds = tmp_path, 0
+    ids = [987651271, 987651272, 987651273]
+    label = "ConcurrentTag_" + uuid.uuid4().hex
+    sid = "race-" + uuid.uuid4().hex[:24]
+    class SharedPixiv(FakePixiv):
+        async def get_novel_snapshot(self, pixiv_id):
+            return RemoteSnapshot(
+                pixiv_id=pixiv_id, work_type=WorkType.NOVEL, title="concurrent",
+                series_id=sid, series_order=1, author_id=1, author_name="test",
+                tags=[{"name": label}, {"name": label.lower()}], text_content="test",
+                version_token="c" * 64, metadata={"series": {"title": "shared"}},
+            )
+    async def archive(pixiv_id):
+        async with SessionLocal() as session:
+            return await CacheService(session, SharedPixiv(), redis_client=get_redis()).get_novel(pixiv_id)
+    try:
+        # Real concurrent full archives check the shared series and relations.
+        results = await asyncio.gather(*(archive(i) for i in ids))
+        assert all(r.source == "remote-created" for r in results)
+        async with SessionLocal() as session:
+            assert (await session.execute(select(func.count()).select_from(Tag).where(
+                Tag.name == label))).scalar_one() == 1
+            assert (await session.execute(select(func.count()).select_from(Series).where(
+                Series.type == "novel", Series.id == sid))).scalar_one() == 1
+            assert (await session.execute(select(func.count()).select_from(WorkTagRelation).where(
+                WorkTagRelation.work_kind == "novel", WorkTagRelation.work_id.in_([str(i) for i in ids])
+            ))).scalar_one() == len(ids)
+        # Deterministically establish two stale read snapshots before either
+        # inserts a second shared tag. The second current read must see the ID.
+        fresh = label + "_stale"
+        entered = asyncio.Event()
+        lock = asyncio.Lock()
+        count = 0
+        async def add_with_snapshot(wid):
+            nonlocal count
+            async with SessionLocal() as session:
+                assert (await session.execute(select(Tag.id).where(Tag.name == fresh))).scalar_one_or_none() is None
+                async with lock:
+                    count += 1
+                    if count == 2:
+                        entered.set()
+                await asyncio.wait_for(entered.wait(), timeout=10)
+                await CacheService(session, SharedPixiv(), redis_client=get_redis())._sync_tags(
+                    str(wid), [{"name": fresh}], work_kind="novel")
+                await session.commit()
+        await asyncio.gather(*(add_with_snapshot(i) for i in ids[:2]))
+        async with SessionLocal() as session:
+            assert (await session.execute(select(func.count()).select_from(Tag).where(
+                Tag.name == fresh))).scalar_one() == 1
+            assert (await session.execute(select(func.count()).select_from(WorkTagRelation)
+                .join(Tag, Tag.id == WorkTagRelation.tag_id).where(Tag.name == fresh))).scalar_one() == 2
+    finally:
+        async with SessionLocal() as session:
+            await session.execute(delete(PixivWork).where(PixivWork.work_kind == "novel",
+                PixivWork.id.in_([str(i) for i in ids])))
+            await session.execute(delete(Series).where(Series.type == "novel", Series.id == sid))
+            await session.execute(delete(Tag).where(Tag.name.in_([label, label + "_stale"])))
+            await session.commit()
+        settings.storage_root, settings.remote_check_ttl_seconds = old_root, old_ttl
+        await close_redis()

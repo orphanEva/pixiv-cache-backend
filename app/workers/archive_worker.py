@@ -13,7 +13,7 @@ from app.clients.pixivpy_client import PixivPyClient
 from app.core.config import get_settings
 from app.core.logging import configure_logging, job_id_ctx
 from app.core.maintenance import maintenance_active, MaintenanceWriter
-from app.core.errors import PixivAuthError, PixivUnavailableError, PrimaryArchiveRequired, is_retryable_archive_error
+from app.core.errors import PixivAuthError, PixivUnavailableError, PrimaryArchiveRequired, archive_dead_reason, is_retryable_archive_error
 from app.core.pixiv_rate_limit import PixivRateLimiter
 from app.clients.account_client_pool import profiles
 from app.workers.account_dispatch import AccountDispatcher
@@ -142,6 +142,7 @@ class ArchiveWorker:
             await self._update_series_member(job, "archived")
             logger.info("archive_job_succeeded", extra={"job_id": job_id, "pixiv_id": job["pixiv_id"],
                         "kind": job["kind"], "source_ids": (latest_job or job).get("source_ids") or [],
+                        "execution_account": account_label,
                         "duration_ms": round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
         except PrimaryArchiveRequired as exc:
@@ -169,12 +170,13 @@ class ArchiveWorker:
                         "pixiv_id": job["pixiv_id"],
                         "attempts": attempts,
                         "retry_in_seconds": delay,
+                        "execution_account": account_label,
                         "error_type": exc.__class__.__name__,
                         "duration_ms": round((time.monotonic()-started)*1000, 2),
                     },
                 )
             else:
-                reason = "retry_exhausted" if retryable else "non_retryable"
+                reason = archive_dead_reason(exc, account_index=account_index, retryable=retryable)
                 await self.queue.mark_dead(job_id, exc, reason=reason)
                 await self._update_series_member(job, "failed", exc)
                 logger.error(
@@ -184,6 +186,7 @@ class ArchiveWorker:
                         "pixiv_id": job["pixiv_id"],
                         "attempts": attempts,
                         "dead_reason": reason,
+                        "execution_account": account_label,
                         "error_type": exc.__class__.__name__,
                     },
                     exc_info=True,

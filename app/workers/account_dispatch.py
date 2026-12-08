@@ -43,8 +43,8 @@ class AccountDispatcher:
         self.worker = worker
         self.profiles = profiles
         self.clients = {0: worker.client}
-        self.clients.update({p.index:new_client(p,worker.redis) for p in profiles})
-        self.states = {i:'starting' for i in self.clients}
+        self.clients.update({p.index:new_client(p,worker.redis) for p in profiles if p.enabled})
+        self.states = {p.index: ('starting' if p.enabled else 'disabled') for p in profiles}
         self.states[0] = 'ready'
         self.tasks = {}
         self.last = -1
@@ -67,12 +67,15 @@ class AccountDispatcher:
                 raise PixivAuthError('Primary configured identity mismatch')
         except Exception:
             for p in self.profiles:
-                self.states[p.index] = 'auth_failed'
+                if p.enabled:
+                    self.states[p.index] = 'auth_failed'
             logger.warning('account_pool_primary_identity_failed')
             return
         for p in self.profiles:
             if self.worker.stop_event.is_set():
                 return
+            if not p.enabled:
+                continue
             try:
                 identity = await self.clients[p.index].get_account_identity(force=True)
                 if str(identity.get('app_user_id')) != p.user_id or (p.cookie and str(identity.get('web_user_id')) != p.user_id):

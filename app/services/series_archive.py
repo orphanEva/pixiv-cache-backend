@@ -14,7 +14,7 @@ from app.core.maintenance import require_writes_allowed
 from app.models.work import PixivWork, Series, SeriesMember, SyncSource, WorkSource, WorkStatus, WorkType, normalize_work_kind
 from app.services.archive_jobs import ArchiveJobQueue
 from app.services.work_sources import upsert_work_sources
-from app.services.cache_service import now_utc, utc_naive
+from app.services.cache_service import now_utc, utc_naive, upsert_series_row, session_dialect
 
 logger = logging.getLogger(__name__)
 
@@ -58,28 +58,32 @@ class SeriesArchiveService:
             )
         sid = str(series_id)
         # 合集按 (type, id) 定位；漫画、小说可使用相同远端 ID。
-        series = await self.session.get(Series, {"type": series_type, "id": sid})
-        if series is None:
-            series = Series(
-                id=sid, type=series_type, title="", author_id="0", author_name=""
-            )
-            self.session.add(series)
-        series.title = str(discovery["title"])[:255]
-        series.caption = discovery.get("caption")
-        series.author_id = str(discovery.get("author_id") or "0")[:32]
-        series.author_name = str(discovery.get("author_name") or "")[:128]
-        series.published_total = published_total
-        series.is_completed = bool(discovery.get("is_completed"))
-        await self.session.flush()
+        metadata = {
+            "title": str(discovery["title"])[:255],
+            "caption": discovery.get("caption"),
+            "author_id": str(discovery.get("author_id") or "0")[:32],
+            "author_name": str(discovery.get("author_name") or "")[:128],
+            "published_total": published_total,
+            "is_completed": bool(discovery.get("is_completed")),
+        }
+        if not await upsert_series_row(self.session, {"id": sid, "type": series_type, **metadata}, metadata):
+            series = await self.session.get(Series, {"type": series_type, "id": sid})
+            if series is None:
+                series = Series(id=sid, type=series_type, **metadata)
+                self.session.add(series)
+            else:
+                for key, value in metadata.items():
+                    setattr(series, key, value)
+            await self.session.flush()
 
-        existing = (
-            await self.session.execute(
-                select(SeriesMember).where(
-                    SeriesMember.series_type == series_type,
-                    SeriesMember.series_id == sid,
-                )
-            )
-        ).scalars().all()
+        members_query = select(SeriesMember).where(
+            SeriesMember.series_type == series_type, SeriesMember.series_id == sid,
+        )
+        if session_dialect(self.session) in {"mysql", "mariadb"}:
+            # The parent upsert holds a row lock. Read the latest committed
+            # members instead of the transaction's older consistent snapshot.
+            members_query = members_query.with_for_update().execution_options(populate_existing=True)
+        existing = (await self.session.execute(members_query)).scalars().all()
         members = {item.work_id: item for item in existing}
         ids = [str(item["id"]) for item in works]
         archived = list((
@@ -159,8 +163,8 @@ class SeriesArchiveService:
             "discovered": len(works), "queued": count,
             "deduplicated": dedup, "already_archived": len(archived_ids),
             "skipped_recent": len(recent_ids),
-            "published_total": series.published_total,
-            "discovery_complete": len(works) >= series.published_total,
+            "published_total": published_total,
+            "discovery_complete": len(works) >= published_total,
         }
 
     async def status(self, series_type: str, series_id: int) -> dict:

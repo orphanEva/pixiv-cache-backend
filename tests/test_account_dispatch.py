@@ -83,3 +83,30 @@ async def test_auxiliary_public_guard_precedes_novel_text():
     with pytest.raises(PrimaryArchiveRequired):
         await client.get_novel_snapshot(42)
     client._call.assert_awaited_once_with(client.api.novel_detail,42)
+
+
+def test_disabled_auxiliary_profile_is_not_constructed_or_dispatched(monkeypatch):
+    from app.workers import account_dispatch
+    settings = SimpleNamespace(pixiv_account_count=2, pixiv_primary_user_id="1",
+        pixiv_refresh_token="primary", pixiv_request_interval_seconds=2)
+    env = {
+        "PIXIV_ACCOUNT_1_USER_ID": "2", "PIXIV_ACCOUNT_1_REFRESH_TOKEN": "one",
+        "PIXIV_ACCOUNT_1_ENABLED": "false",
+        "PIXIV_ACCOUNT_2_USER_ID": "3", "PIXIV_ACCOUNT_2_REFRESH_TOKEN": "two",
+    }
+    configured = profiles(settings, env)
+    assert [p.enabled for p in configured] == [False, True]
+    made = []
+    def create(profile, redis):
+        made.append(profile.index)
+        return object()
+    monkeypatch.setattr(account_dispatch, "new_client", create)
+    dispatcher = account_dispatch.AccountDispatcher(SimpleNamespace(client=object(), redis=None), configured)
+    assert made == [2]
+    assert dispatcher.states[1] == "disabled"
+    dispatcher.states[2] = "ready"
+    dispatcher.last = 0
+    assert dispatcher.available(True) == 2
+    assert dispatcher.available(False) == 0
+    with pytest.raises(ValueError):
+        profiles(settings, {**env, "PIXIV_ACCOUNT_1_ENABLED": "typo"})

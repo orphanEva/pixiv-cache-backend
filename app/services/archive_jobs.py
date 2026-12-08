@@ -527,6 +527,7 @@ return 1
                     "pixiv_id": str(job["pixiv_id"]),
                     "attempts": str(job["attempts"]),
                     "reason": reason,
+                    "execution_account": str(job.get("execution_account") or "primary"),
                     "error_type": exc.__class__.__name__,
                     "error": error_text,
                     "dead_at": finished,

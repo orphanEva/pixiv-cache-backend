@@ -176,7 +176,7 @@ _RESULT_FIELDS = ("complete", "pages", "discovered", "archive_jobs", "skipped_fr
 def _queue_summary(job: dict) -> dict:
     fields = ("job_id", "status", "kind", "pixiv_id", "source_id", "source_ids",
               "attempts", "created_at", "started_at", "finished_at", "retry_at", "error_type",
-              "display_title", "display_author_id", "display_author_name", "execution_account")
+              "display_title", "display_author_id", "display_author_name", "execution_account", "dead_reason")
     out = {k: job[k] for k in fields if k in job}
     # IDs remain exact in JavaScript; no raw exception, result or remote cursor.
     if "pixiv_id" in out:

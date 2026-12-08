@@ -51,3 +51,24 @@ def test_archive_retry_delay_is_exponential_and_capped():
     finally:
         settings.archive_job_retry_base_seconds = old_base
         settings.archive_job_retry_max_seconds = old_max
+
+
+def test_only_known_shared_dictionary_duplicate_keys_are_retryable():
+    from sqlalchemy.exc import IntegrityError
+    def duplicate(key):
+        return IntegrityError("INSERT", {}, Exception(1062, f"Duplicate entry 'x' for key '{key}'"))
+    assert is_retryable_archive_error(duplicate("tags.uk_tag_name"))
+    assert is_retryable_archive_error(duplicate("sync_sources.uk_sync_source_identity"))
+    assert not is_retryable_archive_error(duplicate("works.PRIMARY"))
+    assert not is_retryable_archive_error(IntegrityError("INSERT", {}, Exception(1452, "foreign key")))
+
+
+def test_auxiliary_denials_are_not_global_work_deletions():
+    from app.core.errors import archive_dead_reason, PixivRestrictedError
+    for exc, reason in [
+        (PixivRestrictedError("denied"), "account_access_restricted"),
+        (PixivNotFoundError("not visible"), "account_visibility_unverified"),
+    ]:
+        assert not is_retryable_archive_error(exc)
+        assert archive_dead_reason(exc, account_index=1, retryable=False) == reason
+        assert archive_dead_reason(exc, account_index=0, retryable=False) == "non_retryable"

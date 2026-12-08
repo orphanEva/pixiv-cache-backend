@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import httpx
-from sqlalchemy.exc import DisconnectionError, OperationalError
+from sqlalchemy.exc import DisconnectionError, IntegrityError, OperationalError
 
 
 class PixivRemoteError(Exception):
@@ -52,6 +52,29 @@ class ArchiveMaintenanceError(PixivRemoteError):
     status_code = 503
 
 
+def is_shared_insert_conflict(exc: Exception) -> bool:
+    """Only known shared-dictionary collisions are retryable, not all 1062s."""
+    if not isinstance(exc, IntegrityError):
+        return False
+    args = getattr(exc.orig, "args", ())
+    if not args or str(args[0]) != "1062":
+        return False
+    message = str(args[1]) if len(args) > 1 else ""
+    # MySQL may qualify an index with the table name.
+    return any(f"for key '{key}'" in message for key in (
+        "tags.uk_tag_name", "uk_tag_name", "sync_sources.uk_sync_source_identity",
+        "uk_sync_source_identity",
+    ))
+
+
+def archive_dead_reason(exc: Exception, *, account_index: int, retryable: bool) -> str:
+    # An auxiliary denial is not evidence that a work was globally deleted.
+    # Keep it terminal for review; do not reroute a denial to another account.
+    if account_index and isinstance(exc, (PixivRestrictedError, PixivNotFoundError)):
+        return "account_access_restricted" if isinstance(exc, PixivRestrictedError) else "account_visibility_unverified"
+    return "retry_exhausted" if retryable else "non_retryable"
+
+
 def is_retryable_archive_error(exc: Exception) -> bool:
     """判断归档任务失败是否适合自动重试。
 
@@ -71,6 +94,8 @@ def is_retryable_archive_error(exc: Exception) -> bool:
         ),
     ):
         return False
+    if isinstance(exc, IntegrityError):
+        return is_shared_insert_conflict(exc)
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         return status in {408, 425, 429} or status >= 500

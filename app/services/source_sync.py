@@ -739,9 +739,10 @@ class SourceSyncService:
                                           interval: int, *, run_now: bool = False):
         source_type = (SyncSourceType.NOVEL_SERIES if series_type == "novel"
                        else SyncSourceType.MANGA_SERIES)
-        subscription = (await self.session.execute(select(SyncSource).where(
+        query = select(SyncSource).where(
             SyncSource.source_type == source_type, SyncSource.remote_user_id == str(series_id),
-            SyncSource.restrict_mode == SyncRestrict.PUBLIC))).scalar_one_or_none()
+            SyncSource.restrict_mode == SyncRestrict.PUBLIC)
+        subscription = (await self.session.execute(query)).scalar_one_or_none()
         is_new = subscription is None
         if is_new:
             subscription = SyncSource(
@@ -749,8 +750,20 @@ class SourceSyncService:
                 include_illust=series_type == "manga", include_novel=series_type == "novel",
                 expand_series=False, enabled=True, interval_seconds=interval,
                 next_run_at=now_utc() if run_now else now_utc() + timedelta(seconds=interval))
-            self.session.add(subscription)
-            await self.session.flush()
+            if hasattr(self.session, "begin_nested"):
+                try:
+                    async with self.session.begin_nested():
+                        self.session.add(subscription)
+                        await self.session.flush()
+                except IntegrityError:
+                    existing = (await self.session.execute(query.with_for_update())).scalar_one_or_none()
+                    if existing is None:
+                        raise
+                    subscription, is_new = existing, False
+            else:
+                # Lightweight test adapters do not implement savepoints.
+                self.session.add(subscription)
+                await self.session.flush()
         return subscription, is_new
 
     @staticmethod

@@ -11,7 +11,7 @@ from app.services.archive_jobs import ArchiveJobQueue
 from app.workers import archive_worker
 
 
-async def process_result(monkeypatch, result_source, *, force_refresh=True, max_attempts=5):
+async def process_result(monkeypatch, result_source, *, force_refresh=True, max_attempts=5, account_index=0):
     """Run the actual worker disposition logic against a real in-memory Redis queue."""
     monkeypatch.setattr(get_settings(), "archive_job_max_attempts", max_attempts)
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
@@ -29,6 +29,8 @@ async def process_result(monkeypatch, result_source, *, force_refresh=True, max_
             assert kwargs["bypass_ttl"] is force_refresh
             assert kwargs["refresh"] is True
             events.append("cache_result")
+            if isinstance(result_source, Exception):
+                raise result_source
             return SimpleNamespace(
                 pixiv_id=pixiv_id, source=result_source,
                 model_dump=lambda **_: {"pixiv_id": pixiv_id, "source": result_source},
@@ -59,7 +61,7 @@ async def process_result(monkeypatch, result_source, *, force_refresh=True, max_
         submitted = await queue.enqueue(WorkType.NOVEL, 123, force_refresh=force_refresh)
         stream_id, job_id = await queue.read_one(worker.consumer, block_ms=1)
         assert job_id == submitted["job_id"]
-        await worker._process(stream_id, job_id)
+        await worker._process(stream_id, job_id, account_index=account_index)
         job = await queue.get(job_id)
         delayed = await redis.zscore(queue.retry_zset, job_id)
         remaining = await redis.xlen(queue.stream)
@@ -111,3 +113,20 @@ async def test_successful_forced_verification_completes_normally(monkeypatch, re
     assert job["status"] == "succeeded"
     assert delayed is None and remaining == 0 and dead_events == 0
     assert "mark_succeeded" in events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exception_name,reason", [
+    ("PixivRestrictedError", "account_access_restricted"),
+    ("PixivNotFoundError", "account_visibility_unverified"),
+])
+async def test_auxiliary_denial_is_terminal_without_cross_account_retry(monkeypatch, exception_name, reason):
+    from app.core import errors
+    exc = getattr(errors, exception_name)("not accessible")
+    job, delayed, remaining, dead_events, events = await process_result(
+        monkeypatch, exc, account_index=1)
+    assert job["status"] == "dead"
+    assert job["dead_reason"] == reason
+    assert job["execution_account"] == "account-1"
+    assert delayed is None and remaining == 0 and dead_events == 1
+    assert events == ["cache_result", "member_failed"]

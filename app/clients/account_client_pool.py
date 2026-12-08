@@ -16,6 +16,7 @@ class AccountProfile:
     refresh_token: str = field(repr=False)
     cookie: str = field(repr=False)
     interval: float
+    enabled: bool = True
 
 
 def profiles(settings, env: Mapping[str, str]) -> list[AccountProfile]:
@@ -33,6 +34,10 @@ def profiles(settings, env: Mapping[str, str]) -> list[AccountProfile]:
         uid = env.get(stem+'USER_ID','').strip()
         token = env.get(stem+'REFRESH_TOKEN','').strip()
         cookie = env.get(stem+'COOKIE','').strip()
+        enabled_value = str(env.get(stem+'ENABLED','true')).strip().lower()
+        if enabled_value not in {'true', 'false', '1', '0', 'yes', 'no'}:
+            raise ValueError(f'Invalid account {i} enabled flag')
+        enabled = enabled_value in {'true', '1', 'yes'}
         try:
             interval = float(env.get(stem+'REQUEST_INTERVAL_SECONDS', settings.pixiv_request_interval_seconds))
         except ValueError:
@@ -45,7 +50,7 @@ def profiles(settings, env: Mapping[str, str]) -> list[AccountProfile]:
             raise ValueError(f'Invalid account {i} cookie')
         ids.add(uid)
         tokens.add(token)
-        out.append(AccountProfile(i,uid,token,cookie,interval))
+        out.append(AccountProfile(i,uid,token,cookie,interval,enabled))
     return out
 
 
