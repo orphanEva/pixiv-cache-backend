@@ -2,6 +2,7 @@
 import { ref, computed, onBeforeUnmount } from 'vue'
 import { api,query,setKey } from './api'
 import QueueCenter from './QueueCenter.vue'
+import ArchiveActivity from './ArchiveActivity.vue'
 import ResourceCenter from './ResourceCenter.vue'
 import LibraryBrowser from './LibraryBrowser.vue'
 const nav={library:'资料库',authors:'作者',series:'合集索引',overview:'系统概览',sources:'同步来源',relations:'作者关系',queues:'任务队列',resources:'失效资源',works:'归档明细',jobs:'归档任务',media:'媒体任务',ai:'AI 处理',logs:'运行日志'}
@@ -65,6 +66,7 @@ const taskPath=j=>(view.value==='media'?'/api/media-jobs/':'/api/ops/jobs/')+enc
 <ResourceCenter v-else-if="view==='resources'"/>
 <template v-else>
 <h2>{{nav[view]}}</h2>
+<ArchiveActivity v-if="view==='overview'"/>
 <div v-if="['works','authors','series'].includes(view)" class="toolbar"><form @submit.prevent="search"><input type="search" v-model.trim="q" placeholder="搜索"><button>搜索</button></form><select v-if="view!=='authors'" v-model="type" @change="search"><option value="">全部类型</option><option v-for="t in typeOptions" :key="t">{{t}}</option></select><label v-if="view==='works'"><input type="checkbox" v-model="body" @change="search">正文搜索</label><button v-if="author||series" @click="go('works')">清除作者/合集筛选</button></div>
 <div v-if="['jobs','media'].includes(view)" class="toolbar"><select v-model="status" @change="search"><option value="">全部状态</option><option v-for="s in ['queued','running','finalizing','retry_wait','succeeded','failed','dead']" :key="s">{{s}}</option></select></div>
 <div v-if="view==='logs'" class="toolbar"><select v-model="component" @change="load"><option v-for="s in ['api','archive','sync','media','integrity','supervisor']" :key="s">{{s}}</option></select><select v-model="level" @change="load"><option value="">全部级别</option><option v-for="s in ['INFO','WARNING','ERROR','DEBUG']" :key="s">{{s}}</option></select></div>

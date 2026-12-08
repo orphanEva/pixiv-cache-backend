@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api, query } from './api'
+import ArchiveActivity from './ArchiveActivity.vue'
 const props = defineProps({detail: Function})
 const kind=ref('sync'), status=ref('running'), page=ref(1), cursor=ref('0'), previous=ref([])
 const data=ref(null), error=ref(''), loading=ref(false), auto=ref(true), updated=ref('')
@@ -66,6 +67,7 @@ onUnmounted(()=>{disposed=true;generation++;clearInterval(timer)})
 <template>
   <h2>同步与归档队列</h2>
   <p class="muted">同步源负责发现作者与作品，归档队列负责实际下载和落库。任务成功不代表所有章节都已下载。</p>
+  <ArchiveActivity :auto="auto"/>
   <section class="queue-ops" aria-label="归档运行中心">
     <div class="toolbar"><h3>运行中心</h3><button :disabled="opsLoading" @click="loadOps">刷新指标</button></div>
     <p class="muted" v-if="opsError">{{opsError}}</p>
