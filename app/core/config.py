@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     api_key: str = ""
     remote_check_ttl_seconds: int = 21600
     pixiv_deep_image_check: bool = False
+    pixiv_image_resume_enabled: bool = False
+    pixiv_image_resume_ttl_seconds: int = Field(default=86400, ge=60)
     cache_lock_prefix: str = "pixiv-cache:"
     lock_ttl_seconds: int = 180
     lock_wait_seconds: int = 30

@@ -140,6 +140,10 @@ class AccountDispatcher:
                     beat.result()
                 if init.done():
                     init.result()
+                from app.storage.local_storage import LocalStorage
+                if (await asyncio.to_thread(LocalStorage().space_status))["paused"]:
+                    await asyncio.sleep(10)
+                    continue
                 if await maintenance_active(self.worker.redis):
                     await asyncio.sleep(2)
                     continue

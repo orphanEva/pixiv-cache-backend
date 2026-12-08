@@ -41,6 +41,7 @@ class ArchiveWorker:
         self.stop_event = asyncio.Event()
         self.consumer = f"{socket.gethostname()}-{os.getpid()}"
         self._heartbeat_task: asyncio.Task | None = None
+        self._download_clients = {}
 
     async def run(self) -> None:
         """启动归档 worker 主循环，持续提升到期重试并消费新任务。"""
@@ -100,6 +101,9 @@ class ArchiveWorker:
                 except asyncio.CancelledError:
                     pass
                 self._heartbeat_task = None
+            for http in self._download_clients.values():
+                await http.aclose()
+            self._download_clients.clear()
 
         logger.info("archive_worker_stopped", extra={"consumer": self.consumer})
 
@@ -131,6 +135,10 @@ class ArchiveWorker:
         try:
             async with MaintenanceWriter(self.redis), SessionLocal() as session:
                 service = CacheService(session, client if client is not None else self.client, redis_client=self.redis)
+                if hasattr(self, "_download_clients") and hasattr(service, "storage"):
+                    if account_index not in self._download_clients:
+                        self._download_clients[account_index] = service.storage.create_http_client()
+                    service.storage.shared_http_client = self._download_clients[account_index]
                 result = await service._get(
                     int(job["pixiv_id"]),
                     WorkType(job["kind"]),

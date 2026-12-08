@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+import time
 import hashlib
 import json
 import logging
@@ -28,6 +30,7 @@ class LocalStorage:
         self.settings = get_settings()
         self.root = self.settings.storage_root
         self.rate_limiter = PixivRateLimiter()
+        self.shared_http_client: httpx.AsyncClient | None = None
 
     def version_dir(self, work_type: WorkType, pixiv_id: int, version_no: int) -> Path:
         return self.root / work_type.value / str(pixiv_id) / "versions" / str(version_no)
@@ -166,6 +169,9 @@ class LocalStorage:
         self.root.mkdir(parents=True, exist_ok=True)
         self._ensure_disk_space()
         target = self.version_dir(snapshot.work_type, snapshot.pixiv_id, version_no)
+        if (self.settings.pixiv_image_resume_enabled
+                and snapshot.work_type in (WorkType.ILLUST, WorkType.MANGA)):
+            return str(target), await self._resume_images(snapshot, target, version_no)
         target.mkdir(parents=True, exist_ok=False)
         try:
             if snapshot.work_type == WorkType.NOVEL:
@@ -233,6 +239,83 @@ class LocalStorage:
                     raise ValueError("Pixiv image exceeds configured size limit")
                 sha.update(chunk)
         return sha.hexdigest(), size
+
+    async def _resume_images(self, snapshot: RemoteSnapshot, target: Path, version_no: int) -> list[dict]:
+        """Reuse fully downloaded pages from a matching, recently verified snapshot.
+
+        Called under the existing per-work lock; never expose staging as a DB
+        version. The remote detail/permission check happens before this method.
+        """
+        names = [asset.filename for asset in snapshot.assets]
+        if len(set(names)) != len(names) or any(
+            not name or name in (".", "..") or Path(name).name != name
+            or "/" in name or "\\" in name or name.startswith(".") or name.endswith(".part")
+            for name in names
+        ):
+            raise ValueError("Unsafe or duplicate image filename")
+        staging = self.root / ".resume" / snapshot.work_type.value / str(snapshot.pixiv_id) / str(version_no)
+        root = self.root.resolve()
+        if not staging.resolve().is_relative_to(root) or staging.is_symlink():
+            raise ArchiveStorageError("Unsafe image staging path")
+        manifest = staging / ".manifest.json"
+        identity = hashlib.sha256(json.dumps({
+            "token": snapshot.version_token,
+            "updated": snapshot.updated_at.isoformat() if snapshot.updated_at else None,
+            "assets": [a.model_dump(mode="json") for a in snapshot.assets],
+        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        records = {}
+        if manifest.is_file() and not manifest.is_symlink():
+            try:
+                previous = json.loads(manifest.read_text(encoding="utf-8"))
+                if (previous.get("identity") == identity
+                        and 0 <= time.time() - float(previous["created"]) <= self.settings.pixiv_image_resume_ttl_seconds
+                        and isinstance(previous.get("pages"), dict)):
+                    records = previous["pages"]
+                    created = float(previous["created"])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                records = {}
+        if not records:
+            if staging.exists():
+                await self._local_thread(shutil.rmtree, staging)
+            staging.mkdir(parents=True, exist_ok=False)
+            created = time.time()
+        # Reject unexpected symlinks before opening temporary download paths.
+        if any(child.is_symlink() for child in staging.iterdir()):
+            raise ArchiveStorageError("Unsafe image staging entry")
+        results = []
+        async with self._http_client() as client:
+            for asset in snapshot.assets:
+                path = staging / asset.filename
+                record = records.get(asset.filename, {})
+                try:
+                    valid = (isinstance(record, dict) and record.get("size", 0) <= self.settings.max_asset_bytes
+                             and await self._local_thread(self.validate_local_asset, path,
+                                     record.get("sha256"), int(record.get("size", 0))))
+                except (ValueError, TypeError, OSError):
+                    valid = False
+                if valid:
+                    sha, size = record["sha256"], int(record["size"])
+                else:
+                    sha, size = await self._download_stream(client, asset.url, path,
+                        require_image=True, max_bytes=self.settings.max_asset_bytes)
+                records[asset.filename] = {"sha256": sha, "size": size}
+                temp = staging / ".manifest.json.part"
+                temp.write_text(json.dumps({"identity": identity, "created": created, "pages": records}),
+                                encoding="utf-8")
+                os.replace(temp, manifest)
+                results.append(self._asset(asset.page_index, "image", target / asset.filename, sha, size, asset.url))
+        await require_writer_alive()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            raise ArchiveStorageError("Archive version already exists")
+        # Retain only the expected verified image files when publishing.
+        for child in staging.iterdir():
+            if child.name not in names:
+                if not child.is_file() or child.is_symlink():
+                    raise ArchiveStorageError("Unexpected staging entry")
+                child.unlink()
+        os.rename(staging, target)
+        return results
 
     async def _write_images(self, snapshot: RemoteSnapshot, target: Path) -> list[dict]:
         assets: list[dict] = []
@@ -492,7 +575,15 @@ class LocalStorage:
                 f"Insufficient archive storage: free={free} required={required}"
             )
 
-    def _http_client(self) -> httpx.AsyncClient:
+    @asynccontextmanager
+    async def _http_client(self):
+        if self.shared_http_client is not None:
+            yield self.shared_http_client
+        else:
+            async with self.create_http_client() as client:
+                yield client
+
+    def create_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             headers={"Referer": "https://www.pixiv.net/", "User-Agent": "Mozilla/5.0"},
             follow_redirects=True,
