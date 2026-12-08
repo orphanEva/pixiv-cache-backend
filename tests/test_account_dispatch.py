@@ -120,3 +120,16 @@ def test_pinned_archive_job_never_rotates_to_another_account():
     assert dispatch.available(True, 1) is None
     assert dispatch.available(True, 2) == 2
     assert dispatch.available(False, 2) is None
+
+
+@pytest.mark.asyncio
+async def test_worker_auth_probe_respects_account_cooldown():
+    from unittest.mock import AsyncMock
+    from app.clients.pixivpy_client import PixivPyClient
+    from app.core.errors import PixivAuthenticationUnavailableError
+    client = PixivPyClient.__new__(PixivPyClient)
+    client.rate_limiter = SimpleNamespace(
+        check_auth_cooldown=AsyncMock(side_effect=PixivAuthenticationUnavailableError('cooling down')))
+    client.get_authenticated_user_id = AsyncMock(return_value=42)
+    assert not await client.worker_auth_ready()
+    client.get_authenticated_user_id.assert_not_awaited()

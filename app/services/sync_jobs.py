@@ -133,6 +133,14 @@ return 1
         # Keep source/full/restart_scan/rerun_full fields intact.
         script = """
 if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
+local owner = redis.call('GET', KEYS[2])
+if owner and owner ~= ARGV[1] then
+  -- Do not overwrite the dedupe lock of a newer job.
+  redis.call('HSET', KEYS[1], 'status', 'failed', 'error_type', 'SupersededJob', 'error', '')
+  redis.call('XACK', KEYS[3], ARGV[5], ARGV[2])
+  redis.call('XDEL', KEYS[3], ARGV[2])
+  return 0
+end
 redis.call('HINCRBY', KEYS[1], 'attempts', -1)
 redis.call('HSET', KEYS[1], 'status', 'queued', 'started_at', '', 'finished_at', '',
   'error_type', 'PixivAuthenticationUnavailableError', 'error', '')

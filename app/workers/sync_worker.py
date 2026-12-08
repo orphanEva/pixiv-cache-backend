@@ -225,6 +225,8 @@ class SyncWorker:
                        **{key: result[key] for key in ("source_type", "complete", "pages", "discovered", "archive_jobs", "related_authors", "reason") if key in result}},
             )
         except (PixivAuthenticationUnavailableError, PixivAuthError) as exc:
+            if isinstance(exc, PixivAuthError):
+                await self.client.rate_limiter.mark_auth_failure()
             await self.queue.defer_auth(job_id, stream_id)
             disposition_saved = False  # defer_auth atomically replaces and acknowledges the entry
             logger.warning('sync_job_auth_deferred', extra={'job_id': job_id, 'error_type': type(exc).__name__})

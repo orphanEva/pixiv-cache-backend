@@ -100,6 +100,14 @@ class AccountDispatcher:
                 del self.tasks[i]
                 task.result()
 
+    async def refresh_auth_gates(self):
+        # A sibling API/sync process may have recorded a primary auth failure.
+        # Check ready lanes without blocking on a remote authentication probe.
+        for i, client in self.clients.items():
+            if self.states[i] == 'ready' and i not in self.tasks:
+                if await client.rate_limiter.auth_retry_after() > 0:
+                    self.states[i] = 'auth_cooldown'
+
     def available(self, shared, required_account=None):
         candidates = [i for i,s in self.states.items() if s=='ready' and i not in self.tasks
                       and (shared or i==0) and (required_account is None or i == required_account)]
@@ -132,6 +140,7 @@ class AccountDispatcher:
                     continue
                 if not await self.worker.circuit.wait_for_consumer(self.worker.stop_event):
                     break
+                await self.refresh_auth_gates()
                 if self.available(True) is None:
                     await asyncio.sleep(.2)
                     continue
@@ -152,6 +161,10 @@ class AccountDispatcher:
                 shared = await eligible(job)
                 pinned = job.get('required_account')
                 required_account = int(pinned) if pinned not in (None, '') else None
+                pinned_user = job.get('required_user_id')
+                if pinned_user and (required_account not in self.clients or
+                        getattr(self.clients[required_account], 'expected_user_id', None) != pinned_user):
+                    required_account = -1  # never redirect a pinned job to a replacement account
                 while not self.worker.stop_event.is_set():
                     self.reap()
                     if pending_lease.done():
@@ -162,6 +175,7 @@ class AccountDispatcher:
                         break
                     if init.done():
                         init.result()
+                    await self.refresh_auth_gates()
                     i = self.available(shared, required_account)
                     if i is not None:
                         self.last=i

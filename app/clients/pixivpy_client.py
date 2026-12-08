@@ -23,6 +23,7 @@ from app.clients.account_client_pool import require_public_work
 from app.core.errors import (
     PixivAuthError,
     PixivAuthenticationUnavailableError,
+    PixivAuthenticationError,
     PixivNotFoundError,
     PixivRemoteError,
     PixivRestrictedError,
@@ -148,7 +149,7 @@ class PixivPyClient(PixivClient):
                 return
 
             if not self.refresh_token:
-                raise PixivAuthError("Pixiv App authentication unavailable: configure PIXIV_REFRESH_TOKEN")
+                raise PixivAuthenticationError("Pixiv App authentication unavailable: configure PIXIV_REFRESH_TOKEN")
             await self.rate_limiter.check_auth_cooldown()
             try:
                 result = await self._invoke_api(self.api.auth, refresh_token=self.refresh_token)
@@ -164,14 +165,21 @@ class PixivPyClient(PixivClient):
                     'reason': 'transport' if _transport_failure(exc) else 'authentication',
                 })
                 await self.rate_limiter.mark_auth_failure()
-                raise PixivAuthenticationUnavailableError(
-                    'Pixiv authentication temporarily unavailable; check account credentials and connectivity'
+                self._next_auth_at = 0.0
+                if isinstance(exc, PixivUnavailableError) or _transport_failure(exc) or (
+                    response is not None and (response.status_code == 429 or response.status_code >= 500)
+                ):
+                    raise PixivAuthenticationUnavailableError(
+                        'Pixiv authentication temporarily unavailable; check connectivity'
+                    ) from None
+                raise PixivAuthenticationError(
+                    'Pixiv App authentication failed; verify PIXIV_REFRESH_TOKEN'
                 ) from None
 
             if self.expected_user_id is not None and str(getattr(self.api,'user_id',None)) != self.expected_user_id:
                 self._next_auth_at = 0.0
                 await self.rate_limiter.mark_auth_failure()
-                raise PixivAuthenticationUnavailableError('Pixiv configured account identity mismatch')
+                raise PixivAuthenticationError('Pixiv configured account identity mismatch')
             self._next_auth_at = time.monotonic() + 45 * 60
 
     async def worker_auth_ready(self) -> bool:

@@ -76,6 +76,16 @@ class ArchiveWorker:
                 if item is None:
                     continue
                 stream_id, job_id = item
+                job = await self.queue.get(job_id)
+                if job and job.get('status') in {'queued', 'running', 'finalizing'}:
+                    pinned = job.get('required_account')
+                    user_id = job.get('required_user_id')
+                    if (pinned not in (None, '', '0', 0) or
+                            (user_id and user_id != getattr(self.client, 'expected_user_id', None))):
+                        await self.queue.schedule_retry(
+                            stream_id, job_id, PixivAuthenticationUnavailableError('Assigned account unavailable'),
+                            delay_seconds=60)
+                        continue
                 await self._process(stream_id, job_id)
         finally:
             if self._heartbeat_task is not None:
@@ -155,11 +165,15 @@ class ArchiveWorker:
             logger.info('archive_job_primary_required',extra={'job_id':job_id,'execution_account':account_label})
         except (PixivAuthenticationUnavailableError, PixivAuthError) as exc:
             auth_failed = True
+            assigned_client = client if client is not None else self.client
+            if isinstance(exc, PixivAuthError):
+                await assigned_client.rate_limiter.mark_auth_failure()
             # Keep an already attempted job on its original lane. Never use
             # another account to retry an upstream authentication denial.
             await self.queue.schedule_retry(
                 stream_id, job_id, exc, delay_seconds=60, refund_attempt=True,
                 required_account=account_index,
+                required_user_id=getattr(assigned_client, 'expected_user_id', None),
             )
             logger.warning('archive_job_auth_deferred', extra={
                 'job_id': job_id, 'execution_account': account_label, 'error_type': type(exc).__name__,
