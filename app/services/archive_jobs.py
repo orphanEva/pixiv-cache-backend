@@ -643,6 +643,55 @@ return 1
                     self.dedupe_key(WorkType(job["kind"]), int(job["pixiv_id"])), job_id))
         return protected
 
+    def account_metrics_key(self, account: str, day: str | None = None) -> str:
+        day = day or datetime.now(timezone.utc).date().isoformat()
+        return self.status_prefix + "metrics:" + day + ":" + account
+
+    async def record_account_event(self, account: str, outcome: str, duration_ms: int) -> None:
+        """Bounded daily attempt counters; never store credentials or remote payloads."""
+        key = self.account_metrics_key(account)
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.hincrby(key, outcome, 1)
+            pipe.hincrby(key, "duration_ms", max(0, duration_ms))
+            pipe.expire(key, 8 * 86400)
+            await pipe.execute()
+
+    @staticmethod
+    def recoverable_local_failure(job: dict) -> bool:
+        if job.get("status") != "dead":
+            return False
+        error = str(job.get("error") or "")
+        typ = job.get("error_type")
+        if typ == "IntegrityError" and "1062" in error:
+            return any(key in error for key in ("tags.uk_tag_name", "uk_tag_name", "uk_sync_source_identity"))
+        if typ == "OperationalError":
+            return any(f"({errno}," in error for errno in (1205, 1213))
+        return False
+
+    async def recover_local_failures(self, *, limit: int = 50, dry_run: bool = True, cursor: int = 0) -> dict:
+        """Review a bounded page; explicit replay only for known local DB contention."""
+        next_cursor, entries = await self.redis.zscan(self.status_index_key("dead"), cursor=cursor, count=100)
+        candidates = []
+        for job_id, _ in entries:
+            job = await self.get(job_id)
+            if job and self.recoverable_local_failure(job):
+                candidates.append(job)
+        # Redis SCAN count is a hint, not a strict bound. Return all candidate
+        # IDs from this page so operators can repeat without losing a match.
+        if dry_run:
+            return {"matches": len(candidates), "jobs": [{"job_id": j["job_id"], "pixiv_id": str(j["pixiv_id"]),
+                "kind": j["kind"], "error_type": j["error_type"]} for j in candidates[:limit]],
+                "next_cursor": str(next_cursor), "dry_run": True}
+        replayed = []
+        for job in candidates[:limit]:
+            # An old DLQ record can outlive a later successful archive. Replay
+            # still passes through the regular work lock and source dedupe.
+            result = await self.replay(job["job_id"])
+            if result:
+                replayed.append(result["job_id"])
+        return {"matches": len(candidates), "replayed": len(replayed), "job_ids": replayed,
+                "next_cursor": str(next_cursor), "dry_run": False}
+
     async def queue_stats(self) -> dict[str, Any]:
         """返回归档队列、重试集合、DLQ 和各任务状态的统计信息。"""
         await self.ensure_group()

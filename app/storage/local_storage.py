@@ -475,11 +475,17 @@ class LocalStorage:
         finally:
             part.unlink(missing_ok=True)
 
-    def _ensure_disk_space(self, required_extra: int = 0) -> None:
+    def space_status(self) -> dict:
         probe = self.root
         while not probe.exists() and probe != probe.parent:
             probe = probe.parent
-        free = shutil.disk_usage(probe).free
+        disk = shutil.disk_usage(probe)
+        minimum = self.settings.storage_min_free_bytes
+        return {"free_bytes": disk.free, "total_bytes": disk.total,
+                "minimum_free_bytes": minimum, "paused": disk.free < minimum}
+
+    def _ensure_disk_space(self, required_extra: int = 0) -> None:
+        free = self.space_status()["free_bytes"]
         required = self.settings.storage_min_free_bytes + max(0, int(required_extra))
         if free < required:
             raise ArchiveStorageError(

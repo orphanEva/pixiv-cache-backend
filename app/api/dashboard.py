@@ -287,8 +287,28 @@ async def archive_account_pool():
     values = await get_redis().mget([heartbeat_key(settings,i) for i in range(settings.pixiv_account_count+1)])
     if not settings.pixiv_account_count:
         values = ['ready' if await get_redis().get(settings.archive_worker_heartbeat_key) else None]
-    return {"count": settings.pixiv_account_count, "accounts":[
-        {"index":i,"state":v or "offline"} for i,v in enumerate(values)]}
+    redis = get_redis()
+    queue = ArchiveJobQueue(redis)
+    accounts = []
+    for i, value in enumerate(values):
+        label = "primary" if i == 0 else f"account-{i}"
+        raw = await redis.hgetall(queue.account_metrics_key(label))
+        counts = {key: int(raw.get(key, 0)) for key in
+                  ("succeeded", "dead", "retried", "route_deferred", "auth_deferred", "duration_ms")}
+        terminal = counts["succeeded"] + counts["dead"]
+        accounts.append({"index": i, "state": value or "offline", "metrics": counts,
+                         "success_rate": counts["succeeded"] / terminal if terminal else None})
+    # Current work IDs only; no credentials, remote URL or error bodies.
+    for state in ("running", "finalizing"):
+        jobs = (await queue.list_jobs(status=state, page=1, page_size=100))["items"]
+        for job in jobs:
+            label = job.get("execution_account") or "primary"
+            for account in accounts:
+                if label == ("primary" if account["index"] == 0 else f"account-{account['index']}"):
+                    account["current_job"] = _queue_summary(job)
+    return {"count": settings.pixiv_account_count, "accounts": accounts,
+            "metrics_day_utc": datetime.now(timezone.utc).date().isoformat(),
+            "metrics_scope": "recorded_attempts_since_upgrade"}
 
 
 @router.get("/api/dashboard/remote-circuit")
@@ -316,3 +336,19 @@ async def resume_remote_circuit():
 @router.get("/api/dashboard/queue-pressure")
 async def archive_queue_pressure():
     return await ArchiveJobQueue(get_redis()).backpressure()
+
+
+@router.post("/api/dashboard/queues/archive/recover-local")
+async def recover_local_archive_jobs(limit: int = Query(50, ge=1, le=100),
+                                     dry_run: bool = Query(True),
+                                     cursor: str = Query("0", pattern=r"^[0-9]{1,20}$")):
+    if int(cursor) >= 2**64:
+        raise HTTPException(422, "Invalid Redis cursor")
+    return await ArchiveJobQueue(get_redis()).recover_local_failures(
+        limit=limit, dry_run=dry_run, cursor=int(cursor))
+
+
+@router.get("/api/dashboard/storage-pressure")
+async def archive_storage_pressure():
+    from app.storage.local_storage import LocalStorage
+    return await asyncio.to_thread(LocalStorage().space_status)

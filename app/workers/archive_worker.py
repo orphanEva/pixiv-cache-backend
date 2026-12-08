@@ -56,6 +56,10 @@ class ArchiveWorker:
                 await AccountDispatcher(self, configured).run()
                 return
             while not self.stop_event.is_set():
+                from app.storage.local_storage import LocalStorage
+                if (await asyncio.to_thread(LocalStorage().space_status))["paused"]:
+                    await asyncio.sleep(10)
+                    continue
                 if await maintenance_active(self.redis):
                     await asyncio.sleep(2)
                     continue
@@ -123,6 +127,7 @@ class ArchiveWorker:
         lease_task = asyncio.create_task(self._touch_job_lease(stream_id))
         acknowledge = False
         auth_failed = False
+        outcome = None
         try:
             async with MaintenanceWriter(self.redis), SessionLocal() as session:
                 service = CacheService(session, client if client is not None else self.client, redis_client=self.redis)
@@ -159,12 +164,14 @@ class ArchiveWorker:
                         "execution_account": account_label,
                         "duration_ms": round((time.monotonic()-started)*1000, 2)})
             acknowledge = True
+            outcome = "succeeded"
         except PrimaryArchiveRequired as exc:
             if not account_index:
                 raise
             # Only a local routing decision; never redirect a remote 401/403/429.
             await self.queue.schedule_retry(stream_id,job_id,exc,delay_seconds=1,primary_only=True)
             logger.info('archive_job_primary_required',extra={'job_id':job_id,'execution_account':account_label})
+            outcome = "route_deferred"
         except (PixivAuthenticationUnavailableError, PixivAuthError) as exc:
             auth_failed = True
             assigned_client = client if client is not None else self.client
@@ -177,6 +184,7 @@ class ArchiveWorker:
                 required_account=account_index,
                 required_user_id=getattr(assigned_client, 'expected_user_id', None),
             )
+            outcome = "auth_deferred"
             logger.warning('archive_job_auth_deferred', extra={
                 'job_id': job_id, 'execution_account': account_label, 'error_type': type(exc).__name__,
             })
@@ -191,6 +199,7 @@ class ArchiveWorker:
                     exc,
                     delay_seconds=delay,
                 )
+                outcome = "retried"
                 logger.warning(
                     "archive_job_retry_scheduled",
                     extra={
@@ -220,6 +229,7 @@ class ArchiveWorker:
                     exc_info=True,
                 )
                 acknowledge = True
+                outcome = "dead"
         finally:
             lease_task.cancel()
             try:
@@ -232,6 +242,11 @@ class ArchiveWorker:
                 job_id_ctx.reset(job_token)
         if acknowledge:
             await self.queue.ack(stream_id)
+        if outcome is not None and hasattr(self.queue, "record_account_event"):
+            try:
+                await self.queue.record_account_event(account_label, outcome, int((time.monotonic()-started)*1000))
+            except Exception:
+                logger.warning("archive_account_metrics_failed", extra={"execution_account": account_label})
         return auth_failed
 
     async def _update_series_member(self, job: dict, status: str, exc: Exception | None = None) -> None:

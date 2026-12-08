@@ -64,6 +64,10 @@ class SyncWorker:
                     await asyncio.sleep(2)
                     continue
                 from app.services.archive_jobs import ArchiveJobQueue
+                from app.storage.local_storage import LocalStorage
+                if (await asyncio.to_thread(LocalStorage().space_status))["paused"]:
+                    await asyncio.sleep(10)
+                    continue
                 if (await ArchiveJobQueue(self.redis).backpressure())['paused']:
                     await asyncio.sleep(5)
                     continue
