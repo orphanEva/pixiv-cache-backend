@@ -658,7 +658,7 @@ return 1
 
     @staticmethod
     def recoverable_local_failure(job: dict) -> bool:
-        if job.get("status") != "dead":
+        if job.get("status") != "dead" or job.get("recovered_to"):
             return False
         error = str(job.get("error") or "")
         typ = job.get("error_type")
@@ -686,9 +686,21 @@ return 1
         for job in candidates[:limit]:
             # An old DLQ record can outlive a later successful archive. Replay
             # still passes through the regular work lock and source dedupe.
-            result = await self.replay(job["job_id"])
-            if result:
-                replayed.append(result["job_id"])
+            marker = self.status_key(job["job_id"]) + ":local_recovery"
+            # Lease avoids concurrent operator clicks. Keep the result on the
+            # original terminal hash so later batch scans don't replay it again.
+            if not await self.redis.set(marker, "1", nx=True, ex=300):
+                continue
+            try:
+                current = await self.get(job["job_id"])
+                if not current or not self.recoverable_local_failure(current):
+                    continue
+                result = await self.replay(job["job_id"])
+                if result:
+                    await self.redis.hset(self.status_key(job["job_id"]), "recovered_to", result["job_id"])
+                    replayed.append(result["job_id"])
+            finally:
+                await self.redis.delete(marker)
         return {"matches": len(candidates), "replayed": len(replayed), "job_ids": replayed,
                 "next_cursor": str(next_cursor), "dry_run": False}
 

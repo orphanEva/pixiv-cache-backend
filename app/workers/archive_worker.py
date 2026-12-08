@@ -201,12 +201,16 @@ class ArchiveWorker:
             attempts = int(job.get("attempts") or 0)
             if retryable and attempts < self.settings.archive_job_max_attempts:
                 delay = self.queue.retry_delay_seconds(attempts)
-                await self.queue.schedule_retry(
-                    stream_id,
-                    job_id,
-                    exc,
-                    delay_seconds=delay,
-                )
+                # Network/rate-limit retries stay on the same verified identity.
+                # Local DB conflicts remain eligible for ordinary safe scheduling.
+                pinned = isinstance(exc, PixivUnavailableError) and account_index != 0
+                if pinned:
+                    await self.queue.schedule_retry(
+                        stream_id, job_id, exc, delay_seconds=delay,
+                        required_account=account_index,
+                        required_user_id=getattr(client, 'expected_user_id', None))
+                else:
+                    await self.queue.schedule_retry(stream_id, job_id, exc, delay_seconds=delay)
                 outcome = "retried"
                 logger.warning(
                     "archive_job_retry_scheduled",

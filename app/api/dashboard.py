@@ -118,7 +118,7 @@ async def cancel_request(request_id: str):
 Component = Literal["api", "archive", "sync", "media", "integrity", "supervisor"]
 LOG_FIELDS = ("ts", "level", "component", "pid", "job_id", "source_id", "pixiv_id",
               "author_id", "error_type", "duration_ms", "status_code", "pages", "queued",
-              "discovered", "complete", "dead_reason")
+              "discovered", "complete", "dead_reason", "execution_account")
 
 
 def read_log_tail(path: Path, limit: int, level: str | None) -> list[dict]:

@@ -152,3 +152,20 @@ async def test_priority_lane_and_normal_fairness(queue):
         await queue.ack(message)
     assert await queue.redis.xlen(queue.stream) == 0
     assert await queue.redis.xlen(queue.priority_stream) == 0
+
+
+@pytest.mark.asyncio
+async def test_local_dead_recovery_excludes_remote_errors(queue):
+    from sqlalchemy.exc import IntegrityError
+    from app.core.errors import PixivRestrictedError
+    first = await queue.enqueue(WorkType.NOVEL, 993201)
+    second = await queue.enqueue(WorkType.NOVEL, 993202)
+    await queue.mark_dead(first["job_id"], IntegrityError("INSERT", {},
+        Exception(1062, "Duplicate entry 'test' for key 'tags.uk_tag_name'")), reason="non_retryable")
+    await queue.mark_dead(second["job_id"], PixivRestrictedError("denied"), reason="non_retryable")
+    preview = await queue.recover_local_failures(dry_run=True, limit=100)
+    assert {j["job_id"] for j in preview["jobs"]} == {first["job_id"]}
+    result = await queue.recover_local_failures(dry_run=False, limit=100)
+    assert result["replayed"] == 1
+    assert (await queue.get(first["job_id"]))["recovered_to"] == result["job_ids"][0]
+    assert not (await queue.recover_local_failures(dry_run=True, limit=100))["jobs"]
