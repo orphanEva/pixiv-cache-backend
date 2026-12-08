@@ -311,3 +311,8 @@ async def resume_remote_circuit():
     limiter = PixivRateLimiter(get_redis())
     await limiter.resume()
     return await limiter.status()
+
+
+@router.get("/api/dashboard/queue-pressure")
+async def archive_queue_pressure():
+    return await ArchiveJobQueue(get_redis()).backpressure()

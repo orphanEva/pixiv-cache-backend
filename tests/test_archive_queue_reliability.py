@@ -114,3 +114,27 @@ async def test_worker_leaves_pending_message_when_cancelled_or_status_write_fail
         await worker._process("1-0", "job")
     queue.ack.assert_not_awaited()
     assert service._get.await_args.kwargs["bookmark_if_missing"] is True
+
+
+@pytest.mark.asyncio
+async def test_active_archive_job_and_dedupe_do_not_expire(queue):
+    job = await queue.enqueue(WorkType.NOVEL, 882233)
+    assert await queue.redis.ttl(queue.status_key(job["job_id"])) == -1
+    assert await queue.redis.ttl(queue.dedupe_key(WorkType.NOVEL, 882233)) == -1
+    await queue.mark_succeeded(job["job_id"], {})
+    assert await queue.redis.ttl(queue.status_key(job["job_id"])) > 0
+    assert await queue.redis.exists(queue.dedupe_key(WorkType.NOVEL, 882233)) == 0
+
+
+@pytest.mark.asyncio
+async def test_backpressure_hysteresis(queue, monkeypatch):
+    monkeypatch.setattr(queue.settings, "archive_queue_high_watermark", 3)
+    monkeypatch.setattr(queue.settings, "archive_queue_low_watermark", 1)
+    for i in range(3):
+        await queue.enqueue(WorkType.NOVEL, 99100+i)
+    assert (await queue.backpressure())["paused"]
+    for i in range(2):
+        message, job_id = await queue.read_one("pressure-test", block_ms=1)
+        await queue.mark_succeeded(job_id, {})
+        await queue.ack(message)
+        assert (await queue.backpressure())["paused"] is (i == 0)

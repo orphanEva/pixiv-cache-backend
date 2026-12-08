@@ -122,7 +122,7 @@ end
 for i = 1, #ARGV - 1 do
   redis.call('SADD', KEYS[2], ARGV[i])
 end
-redis.call('EXPIRE', KEYS[2], ARGV[#ARGV])
+redis.call('PERSIST', KEYS[2])
 return 1
 """
         result = await self.redis.eval(
@@ -149,7 +149,10 @@ return 0
         """把任务从旧状态索引移动到新状态索引。"""
         raw_score = await self.redis.hget(self.status_key(job_id), "created_ts")
         score = float(raw_score) if raw_score else time.time()
+        if status not in ACTIVE_STATUSES:
+            score = time.time()
         async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.zadd(self.index_zset, {job_id: score})
             for candidate in JOB_STATUSES:
                 pipe.zrem(self.status_index_key(candidate), job_id)
             pipe.zadd(self.status_index_key(status), {job_id: score})
@@ -158,15 +161,24 @@ return 0
     async def _prune_indices(self) -> None:
         """清理超过任务状态保留期的查询索引，避免索引无限增长。"""
         cutoff = time.time() - self.settings.archive_job_status_ttl_seconds
-        async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.zremrangebyscore(self.index_zset, "-inf", cutoff)
-            for status in JOB_STATUSES:
-                pipe.zremrangebyscore(
-                    self.status_index_key(status),
-                    "-inf",
-                    cutoff,
-                )
-            await pipe.execute()
+        # Never prune active jobs simply because their creation time is old.
+        script = """
+local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 500)
+for _, id in ipairs(ids) do
+  local status = redis.call('HGET', ARGV[2] .. id, 'status')
+  if not status then
+    redis.call('ZREM', KEYS[1], id)
+    redis.call('ZREM', KEYS[2], id)
+  elseif status ~= ARGV[3] then
+    redis.call('ZREM', KEYS[1], id)
+  end
+end
+return #ids
+"""
+        for status in JOB_STATUSES:
+            if status not in ACTIVE_STATUSES:
+                await self.redis.eval(script, 2, self.status_index_key(status),
+                                      self.index_zset, repr(cutoff), self.status_prefix, status)
 
     async def enqueue(
         self,
@@ -229,17 +241,15 @@ if existing then
     end
     if ARGV[7] == '1' then redis.call('HSET', key, 'force_refresh', '1') end
     if ARGV[8] == '1' then redis.call('HSET', key, 'bookmark_if_missing', '1') end
-    redis.call('EXPIRE', key, ARGV[4])
-    redis.call('EXPIRE', key .. ':sources', ARGV[4])
-    redis.call('EXPIRE', KEYS[1], ARGV[5])
+    redis.call('PERSIST', key)
+    redis.call('PERSIST', key .. ':sources')
+    redis.call('PERSIST', KEYS[1])
     return {existing, 1}
   end
 end
 for name, value in pairs(fields) do redis.call('HSET', KEYS[2], name, value) end
-redis.call('EXPIRE', KEYS[2], ARGV[4])
 for _, source in ipairs(sources) do redis.call('SADD', KEYS[3], tostring(source)) end
-redis.call('EXPIRE', KEYS[3], ARGV[4])
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[5])
+redis.call('SET', KEYS[1], ARGV[1])
 redis.call('ZADD', KEYS[4], ARGV[9], ARGV[1])
 redis.call('ZADD', KEYS[5], ARGV[9], ARGV[1])
 redis.call('XADD', KEYS[6], '*', 'job_id', ARGV[1])
@@ -348,8 +358,8 @@ if status ~= 'queued' and status ~= 'running' and status ~= 'finalizing' then re
 redis.call('HINCRBY', KEYS[1], 'attempts', 1)
 redis.call('HSET', KEYS[1], 'status', 'running', 'started_at', ARGV[1],
   'finished_at', '', 'retry_at', '', 'consumer', ARGV[2], 'error_type', '', 'error', '', 'dead_reason', '')
-redis.call('EXPIRE', KEYS[1], ARGV[3])
-redis.call('EXPIRE', KEYS[2], ARGV[3])
+redis.call('PERSIST', KEYS[1])
+redis.call('PERSIST', KEYS[2])
 return 1
 """
         claimed = await self.redis.eval(
@@ -415,14 +425,8 @@ return 1
                     "dead_reason": "",
                 },
             )
-            pipe.expire(
-                self.status_key(job_id),
-                self.settings.archive_job_status_ttl_seconds,
-            )
-            pipe.expire(
-                self.source_key(job_id),
-                self.settings.archive_job_status_ttl_seconds,
-            )
+            pipe.persist(self.status_key(job_id))
+            pipe.persist(self.source_key(job_id))
             if primary_only:
                 pipe.hset(self.status_key(job_id), 'primary_only', '1')
                 pipe.hdel(self.status_key(job_id), 'required_account', 'required_user_id')
@@ -431,7 +435,7 @@ return 1
                 pipe.hset(self.status_key(job_id), 'required_user_id', required_user_id or '')
             if (primary_only or refund_attempt) and int(job.get('attempts', 0)) > 0:
                 pipe.hincrby(self.status_key(job_id), 'attempts', -1)
-            pipe.expire(dedupe, self.settings.archive_job_dedupe_ttl_seconds)
+            pipe.persist(dedupe)
             pipe.zadd(self.retry_zset, {job_id: retry_epoch})
             pipe.xack(self.stream, self.group, stream_id)
             pipe.xdel(self.stream, stream_id)
@@ -583,6 +587,48 @@ return 1
             )
             await pipe.execute()
         await self._move_status(job_id, status)
+
+    async def backpressure(self) -> dict:
+        """Hysteresis based on durable stream messages and delayed retries."""
+        high = self.settings.archive_queue_high_watermark
+        low = min(self.settings.archive_queue_low_watermark, max(0, high - 1))
+        key = self.stream + ":backpressure"
+        if high == 0:
+            return {"paused": False, "backlog": int(await self.redis.xlen(self.stream)) + int(await self.redis.zcard(self.retry_zset)), "high": 0, "low": 0}
+        script = """
+local count = redis.call('XLEN', KEYS[1]) + redis.call('ZCARD', KEYS[2])
+local paused = redis.call('GET', KEYS[3]) == '1'
+if count >= tonumber(ARGV[1]) then paused = true
+elseif count <= tonumber(ARGV[2]) then paused = false end
+if paused then redis.call('SET', KEYS[3], '1') else redis.call('DEL', KEYS[3]) end
+return {count, paused and 1 or 0}
+"""
+        count, paused = await self.redis.eval(script, 3, self.stream, self.retry_zset, key, high, low)
+        return {"paused": bool(paused), "backlog": int(count), "high": high, "low": low}
+
+    async def protect_legacy_active(self) -> int:
+        """Upgrade existing active hashes without overwriting a newer dedupe owner."""
+        script = """
+local status = redis.call('HGET', KEYS[1], 'status')
+if status ~= 'queued' and status ~= 'running' and status ~= 'finalizing' and status ~= 'retry_wait' then return 0 end
+redis.call('PERSIST', KEYS[1])
+redis.call('PERSIST', KEYS[2])
+local owner = redis.call('GET', KEYS[3])
+if owner == ARGV[1] then redis.call('PERSIST', KEYS[3])
+elseif not owner and status ~= 'finalizing' then redis.call('SET', KEYS[3], ARGV[1], 'NX') end
+return 1
+"""
+        protected = 0
+        async for key in self.redis.scan_iter(match=self.status_prefix + "*", count=200):
+            job_id = key[len(self.status_prefix):]
+            if len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+                continue
+            job = await self.get(job_id)
+            if job and job.get("status") in ACTIVE_STATUSES:
+                protected += int(await self.redis.eval(
+                    script, 3, key, self.source_key(job_id),
+                    self.dedupe_key(WorkType(job["kind"]), int(job["pixiv_id"])), job_id))
+        return protected
 
     async def queue_stats(self) -> dict[str, Any]:
         """返回归档队列、重试集合、DLQ 和各任务状态的统计信息。"""

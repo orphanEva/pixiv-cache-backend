@@ -627,6 +627,9 @@ class SourceSyncService:
         complete = bool(progress.get("complete"))
         budget = max(1, int(page_budget or self.settings.sync_max_pages_per_run))
         while not complete and pages < budget:
+            if pages and self.redis is not None and (await self.archive_queue.backpressure())["paused"]:
+                logger.info("sync_archive_backpressure", extra={"source_id": source_id, "pages": pages})
+                break
             page = await fetch_page(next_params)
             pages += 1
             if not progress.get("started"):

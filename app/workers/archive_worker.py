@@ -47,6 +47,7 @@ class ArchiveWorker:
         if self.settings.schema_check_on_startup:
             await ensure_schema_version(engine)
         await self.queue.ensure_group()
+        await self.queue.protect_legacy_active()
         logger.info("archive_worker_started", extra={"consumer": self.consumer})
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         try:

@@ -50,6 +50,7 @@ class SyncWorker:
         if self.settings.schema_check_on_startup:
             await ensure_schema_version(engine)
         await self.queue.ensure_group()
+        await self.queue.protect_legacy_active()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         logger.info("sync_worker_started", extra={"consumer": self.consumer})
         try:
@@ -61,6 +62,10 @@ class SyncWorker:
                     break
                 if not await self.client.worker_auth_ready():
                     await asyncio.sleep(2)
+                    continue
+                from app.services.archive_jobs import ArchiveJobQueue
+                if (await ArchiveJobQueue(self.redis).backpressure())['paused']:
+                    await asyncio.sleep(5)
                     continue
                 await self._migrate_account_if_needed()
                 if self._account_superseded:

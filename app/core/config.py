@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     archive_job_status_index_prefix: str = "pixiv:archive:status:"
     archive_job_dead_stream: str = "pixiv:archive:dead"
     archive_job_dead_maxlen: int = 10000
+    archive_queue_high_watermark: int = Field(default=10000, ge=0)
+    archive_queue_low_watermark: int = Field(default=3000, ge=0)
     archive_job_max_attempts: int = 5
     archive_job_retry_base_seconds: int = 30
     archive_job_retry_max_seconds: int = 30 * 60

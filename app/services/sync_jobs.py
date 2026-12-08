@@ -63,12 +63,12 @@ if existing then
     return {existing, '1'}
   end
 end
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[6])
+redis.call('SET', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], 'job_id', ARGV[1], 'status', 'queued',
   'source_id', ARGV[3], 'full', ARGV[4], 'rerun_full', '0', 'restart_scan', '0', 'attempts', '0',
   'created_at', ARGV[2], 'started_at', '', 'finished_at', '',
   'error_type', '', 'error', '', 'result', '')
-redis.call('EXPIRE', KEYS[2], ARGV[5])
+redis.call('PERSIST', KEYS[2])
 redis.call('XADD', KEYS[3], '*', 'job_id', ARGV[1])
 return {ARGV[1], '0'}
 """
@@ -83,6 +83,27 @@ return {ARGV[1], '0'}
             raise RuntimeError("Sync job status disappeared immediately after enqueue")
         result["deduplicated"] = str(deduplicated) == "1"
         return result
+
+    async def protect_legacy_active(self) -> int:
+        script = """
+local status = redis.call('HGET', KEYS[1], 'status')
+if status ~= 'queued' and status ~= 'running' then return 0 end
+redis.call('PERSIST', KEYS[1])
+local owner = redis.call('GET', KEYS[2])
+if owner == ARGV[1] then redis.call('PERSIST', KEYS[2])
+elseif not owner then redis.call('SET', KEYS[2], ARGV[1], 'NX') end
+return 1
+"""
+        count = 0
+        async for key in self.redis.scan_iter(match=self.status_prefix + "*", count=200):
+            job_id = key[len(self.status_prefix):]
+            if len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+                continue
+            job = await self.get(job_id)
+            if job and job.get("status") in {"queued", "running"}:
+                count += int(await self.redis.eval(script, 2, key,
+                    self.dedupe_key(job["source_id"]), job_id))
+        return count
 
     async def get(self, job_id: str) -> dict[str, Any] | None:
         raw = await self.redis.hgetall(self.status_key(job_id))
@@ -108,7 +129,7 @@ if status ~= 'queued' and status ~= 'running' then return 0 end
 redis.call('HINCRBY', KEYS[1], 'attempts', 1)
 redis.call('HSET', KEYS[1], 'status', 'running', 'started_at', ARGV[1],
   'consumer', ARGV[2], 'error_type', '', 'error', '', 'finished_at', '')
-redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('PERSIST', KEYS[1])
 return 1
 """
         claimed = await self.redis.eval(script, 1, key, utc_iso(), consumer,
@@ -144,8 +165,8 @@ end
 redis.call('HINCRBY', KEYS[1], 'attempts', -1)
 redis.call('HSET', KEYS[1], 'status', 'queued', 'started_at', '', 'finished_at', '',
   'error_type', 'PixivAuthenticationUnavailableError', 'error', '')
-redis.call('EXPIRE', KEYS[1], ARGV[3])
-redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[4])
+redis.call('PERSIST', KEYS[1])
+redis.call('SET', KEYS[2], ARGV[1])
 redis.call('XADD', KEYS[3], '*', 'job_id', ARGV[1])
 redis.call('XACK', KEYS[3], ARGV[5], ARGV[2])
 redis.call('XDEL', KEYS[3], ARGV[2])
@@ -170,8 +191,8 @@ if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 if redis.call('HGET', KEYS[1], 'rerun_full') == '1' then
   redis.call('HSET', KEYS[1], 'status', 'queued', 'full', '1', 'rerun_full', '0', 'restart_scan', '1',
     'started_at', '', 'finished_at', '', 'error_type', '', 'error', '', 'result', '')
-  redis.call('EXPIRE', KEYS[1], ARGV[7])
-  redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[8])
+  redis.call('PERSIST', KEYS[1])
+  redis.call('SET', KEYS[2], ARGV[1])
   redis.call('XADD', KEYS[3], '*', 'job_id', ARGV[1])
   return 1
 end
