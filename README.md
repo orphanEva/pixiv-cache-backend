@@ -36,3 +36,7 @@ Library search, works/authors/series, source controls, sync and archive queue ce
 ## Unified library browser
 
 Update backend first (new GET /api/library/browse and /api/library/series/{type}/{id}/chapters). Native series are grouped before pagination; standalone works remain separate, no custom collections or progress tracking. Old management pages stay in the same navigation. Image and video requests use the existing authenticated /media/ endpoint through Nginx; no secrets in URLs. Cover previews lazily fetch existing local image files (up to 8 MiB; placeholders otherwise). Full images up to 32 MiB, existing Ugoira MP4/WebM previews up to 128 MiB fetched into memory, no streaming for large video or on-demand conversion yet. Novel text is rendered as plain text; no remote markup. AI actions are still staging only. No extra database migration or middleware. Existing app-level API key remains required.
+
+## Mobile layout
+
+At widths of 760px and below, the same web frontend uses four bottom navigation entries, a More menu, collapsible filters, two-column covers, focused reading controls and labeled management cards. Desktop layout and existing API behavior are retained. This is a responsive mobile web UI, not a native Android/iOS package. No backend migration or deployment change is required.
