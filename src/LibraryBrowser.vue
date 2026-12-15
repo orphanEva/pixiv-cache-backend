@@ -17,6 +17,8 @@ const chapters=computed(()=>chapterData.value?.items||[])
 const currentChapter=computed(()=>chapters.value.findIndex(c=>String(c.pixiv_id)===String(work.value?.pixiv_id)))
 const currentPagination=computed(()=>screen.value==='series'?chapterData.value?.pagination:result.value?.pagination)
 const selectable=ref([])
+const showFilters=ref(false)
+const activeFilters=computed(()=>!!tag.value||!!author.value||grouping.value!=='all'||searchText.value)
 async function guarded(fn){const token=++generation;busy.value=true;error.value='';notice.value='';try{await fn(token)}catch(e){if(token===generation)error.value=e.message}finally{if(token===generation)busy.value=false}}
 function loadList(){screen.value='list';work.value=null;series.value=null;chapterData.value=null;selectable.value=[];return guarded(async n=>{const d=await api(query('/api/library/browse',{page:page.value,page_size:30,type:type.value,grouping:grouping.value,q:q.value,tag:tag.value,author_id:author.value,search_text:searchText.value}));if(n===generation)result.value=d})}
 function search(){page.value=1;return loadList()}
@@ -51,13 +53,13 @@ async function initialize(){if(!props.initialSeries)return loadList();await guar
 initialize()
 </script>
 <template>
-<div class="library-browser">
+<div class="library-browser" :class="'screen-'+screen">
   <p v-if="error" class="error" role="alert">{{error}} <button @click="screen==='list'?loadList():screen==='series'?loadChapters():back()">返回或重试</button></p>
   <p v-if="notice" class="ok" role="status">{{notice}}</p>
   <template v-if="screen==='list'">
     <div class="library-heading"><div><small>AMORE · LOCAL COLLECTION</small><h1>我的资料库</h1><p class="muted">小说、插画、漫画与动图 · 本地归档</p></div><button @click="loadList">刷新</button></div>
     <div class="library-tabs"><button v-for="[t,name] in types" :key="t" :class="{active:type===t}" @click="changeType(t)">{{name}}</button></div>
-    <form class="toolbar library-search" @submit.prevent="search"><input v-model.trim="q" type="search" placeholder="搜索作品、合集、章节、作者"><input v-model.trim="tag" placeholder="精确标签"><select v-model="grouping" @change="search"><option value="all">全部</option><option value="series">仅合集</option><option value="standalone">独立作品</option></select><label v-if="!type||type==='novel'"><input type="checkbox" v-model="searchText">正文</label><button>搜索</button><button type="button" @click="resetFilters">清除</button></form>
+    <form class="toolbar library-search" @submit.prevent="search"><input v-model.trim="q" type="search" placeholder="搜索作品、合集、章节、作者"><button class="mobile-filter-toggle" type="button" :aria-expanded="showFilters" aria-controls="library-filters" @click="showFilters=!showFilters">筛选{{activeFilters?' · 已启用':''}}</button><div id="library-filters" class="library-filters" :class="{'filters-open':showFilters}"><input v-model.trim="tag" placeholder="精确标签" aria-label="精确标签"><select v-model="grouping" @change="search"><option value="all">全部</option><option value="series">仅合集</option><option value="standalone">独立作品</option></select><label v-if="!type||type==='novel'"><input type="checkbox" v-model="searchText">正文</label><button type="button" @click="resetFilters">清除</button><button class="mobile-filter-apply" type="button" @click="showFilters=false;search()">应用筛选</button></div><button class="library-search-submit">搜索</button></form>
     <p v-if="author" class="muted">作者筛选：{{author}}</p>
     <p v-if="busy" class="muted">读取本地资料库…</p>
     <p v-else-if="!result?.items?.length" class="muted">暂无作品</p>
@@ -73,7 +75,7 @@ initialize()
     </div>
   </template>
   <template v-else-if="screen==='series'">
-    <button @click="loadList">← 返回资料库</button>
+    <button @click="loadList();top()">← 返回资料库</button>
     <div class="library-heading"><div><small>{{label(series.type)}}合集</small><h1>{{series.title}}</h1><button class="link-button" @click="byAuthor(series.author_id)">{{series.author_name}}</button><p class="muted">归档 {{series.archived_works}} / {{series.published_total||'未知'}} · {{series.is_completed?'已完结':'连载 / 未标记完结'}}</p></div><button @click="syncSeries">订阅并同步合集</button></div>
     <div v-if="series.type==='novel'" class="toolbar"><button @click="selectable=chapters.filter(c=>c.accessible).map(c=>c.pixiv_id)">选择本页可读章节</button><button @click="stage('annotate',selectable)">登记打标</button><button @click="stage('audio',selectable)">登记音频</button><small>选中 {{selectable.length}} · 执行器未接入</small></div>
     <p v-if="busy" class="muted">读取章节…</p>
@@ -83,7 +85,7 @@ initialize()
     </div><p v-if="!chapters.length">暂无已发现章节</p></div>
   </template>
   <template v-else>
-    <div class="toolbar"><button @click="back">← {{series?'章节目录':'资料库'}}</button><button v-if="series" :disabled="busy" @click="nextChapter(-1);top()">上一章</button><button v-if="series" :disabled="busy" @click="nextChapter(1);top()">下一章</button></div>
+    <div class="toolbar reader-navigation"><button @click="back();top()">← {{series?'章节目录':'资料库'}}</button><button v-if="series" :disabled="busy" @click="nextChapter(-1);top()">上一章</button><button v-if="series" :disabled="busy" @click="nextChapter(1);top()">下一章</button></div>
     <p v-if="busy" class="muted">读取作品…</p>
     <template v-if="work&&!busy">
       <div class="library-heading"><div><small>{{label(work.type)}} · #{{work.pixiv_id}}</small><h1>{{work.title}}</h1><button class="link-button" @click="byAuthor(work.author_id)">{{work.author_name}}</button></div><button @click="refresh(work)">刷新归档</button></div>
@@ -91,9 +93,9 @@ initialize()
       <p v-if="work.caption" class="work-caption">{{work.caption}}</p>
       <p v-if="!work.accessible" class="error">当前作品不可访问。</p>
       <template v-else-if="work.type==='novel'">
-        <div class="toolbar"><label>阅读主题 <select v-model="readerTheme"><option value="night">夜间</option><option value="paper">纸张</option><option value="light">浅色</option></select></label><label>字号 <select v-model.number="font"><option :value="16">小</option><option :value="20">中</option><option :value="24">大</option><option :value="28">特大</option></select></label><button @click="stage('annotate',[work.pixiv_id])">登记打标</button><button @click="stage('audio',[work.pixiv_id])">登记音频</button></div>
+        <div class="toolbar reader-settings"><label>阅读主题 <select v-model="readerTheme"><option value="night">夜间</option><option value="paper">纸张</option><option value="light">浅色</option></select></label><label>字号 <select v-model.number="font"><option :value="16">小</option><option :value="20">中</option><option :value="24">大</option><option :value="28">特大</option></select></label><button @click="stage('annotate',[work.pixiv_id])">登记打标</button><button @click="stage('audio',[work.pixiv_id])">登记音频</button></div>
         <article :class="['reader','reader-'+readerTheme,'font-'+font]">{{work.novel_content??'暂无本地正文'}}</article>
-        <div v-if="series" class="toolbar"><button @click="nextChapter(-1);top()">上一章</button><button @click="back">目录</button><button @click="nextChapter(1);top()">下一章</button></div>
+        <div v-if="series" class="toolbar reader-footer"><button @click="nextChapter(-1);top()">上一章</button><button @click="back">目录</button><button @click="nextChapter(1);top()">下一章</button></div>
       </template>
       <template v-else-if="work.type==='ugoira'">
         <MediaAsset v-if="videoFile" :file="videoFile" video/>
