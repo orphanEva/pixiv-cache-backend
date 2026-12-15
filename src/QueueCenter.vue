@@ -123,18 +123,18 @@ onUnmounted(()=>{disposed=true;generation++;clearInterval(timer)})
   <p v-if="loading" class="muted">正在读取任务…</p>
   <p v-if="data" class="muted">历史保留约 {{Math.round(data.retention_seconds/86400*10)/10}} 天（以 Redis 实际保留为准）。{{kind==='sync'?'同步源按游标分批读取；本批无记录不代表全队列为空，仍可继续翻页。':'已下载历史可在作品库查看。'}}</p>
   <div class="table-wrap" v-if="data">
-    <table>
-      <thead><tr><th>状态</th><th v-if="kind==='sync'">同步来源 / 作者</th><th v-else>作品 / 作者</th><th>任务 ID</th><th>创建 / 开始 / 完成</th><th>进度 / 来源</th><th>尝试 / 错误</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="j in rows" :key="j.job_id">
-        <td><span class="status" :data-status="j.status">{{labels[j.status]??j.status}}</span><small v-if="kind==='archive'" class="block">{{j.priority==='manual'?'手动优先':'普通'}} · {{j.execution_account||'未分配'}}</small></td>
-        <td v-if="kind==='sync'">{{name(j)}}<small class="block">{{j.source?.type??'未知'}} · 来源 #{{j.source_id}}</small></td>
-        <td v-else>{{j.title||'标题尚未缓存'}}<small class="block">{{j.kind==='novel'?'小说':'插画/漫画'}} #{{j.pixiv_id}}</small><small class="block">{{j.author_name||j.author_id||'作者尚未缓存'}}</small></td>
-        <td>{{j.job_id}}</td>
-        <td><small class="block">{{j.created_at||'—'}}</small><small class="block">{{j.started_at||'—'}}</small><small class="block">{{j.finished_at||'—'}}</small></td>
-        <td v-if="kind==='sync'"><span v-if="j.result?.skipped">本次跳过</span><span v-else-if="j.result?.complete===false">本次结束，尚未扫完</span><span v-else-if="j.result?.complete===true">扫描完成</span><span v-else>{{j.source?.continuation_pending?'有续扫检查点':'—'}}</span><small class="block" v-if="j.result?.archive_jobs!==undefined">投递 {{j.result.archive_jobs}} 项</small></td>
-        <td v-else>{{sourceText(j)}}<small v-if="j.retry_at" class="block">重试：{{j.retry_at}}</small></td>
-        <td>{{j.attempts??0}}<small class="block">{{j.error_type||'—'}}</small><small v-if="j.dead_reason" class="block">{{j.dead_reason}}</small></td>
-        <td><button @click="props.detail('队列任务详情',j)">详情</button><button v-if="kind==='archive'&&['succeeded','dead','failed'].includes(j.status)&&!['PixivNotFoundError','PixivRestrictedError','ResourceCooldown'].includes(j.error_type)" :disabled="!!replayBusy" @click="replay(j)">重新投递</button></td>
+    <table class="responsive-table" role="table">
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">状态</th><th scope="col" role="columnheader" v-if="kind==='sync'">同步来源 / 作者</th><th scope="col" role="columnheader" v-else>作品 / 作者</th><th scope="col" role="columnheader">任务 ID</th><th scope="col" role="columnheader">创建 / 开始 / 完成</th><th scope="col" role="columnheader">进度 / 来源</th><th scope="col" role="columnheader">尝试 / 错误</th><th scope="col" role="columnheader">操作</th></tr></thead>
+      <tbody role="rowgroup"><tr role="row" v-for="j in rows" :key="j.job_id">
+        <td role="cell" data-label="状态"><div class="cell-value"><span class="status" :data-status="j.status">{{labels[j.status]??j.status}}</span><small v-if="kind==='archive'" class="block">{{j.priority==='manual'?'手动优先':'普通'}} · {{j.execution_account||'未分配'}}</small></div></td>
+        <td role="cell" data-label="同步来源 / 作者" v-if="kind==='sync'"><div class="cell-value">{{name(j)}}<small class="block">{{j.source?.type??'未知'}} · 来源 #{{j.source_id}}</small></div></td>
+        <td role="cell" data-label="作品 / 作者" v-else><div class="cell-value">{{j.title||'标题尚未缓存'}}<small class="block">{{j.kind==='novel'?'小说':'插画/漫画'}} #{{j.pixiv_id}}</small><small class="block">{{j.author_name||j.author_id||'作者尚未缓存'}}</small></div></td>
+        <td role="cell" data-label="任务 ID"><div class="cell-value">{{j.job_id}}</div></td>
+        <td role="cell" data-label="创建 / 开始 / 完成"><div class="cell-value"><small class="block">{{j.created_at||'—'}}</small><small class="block">{{j.started_at||'—'}}</small><small class="block">{{j.finished_at||'—'}}</small></div></td>
+        <td role="cell" data-label="进度 / 来源" v-if="kind==='sync'"><div class="cell-value"><span v-if="j.result?.skipped">本次跳过</span><span v-else-if="j.result?.complete===false">本次结束，尚未扫完</span><span v-else-if="j.result?.complete===true">扫描完成</span><span v-else>{{j.source?.continuation_pending?'有续扫检查点':'—'}}</span><small class="block" v-if="j.result?.archive_jobs!==undefined">投递 {{j.result.archive_jobs}} 项</small></div></td>
+        <td role="cell" data-label="进度 / 来源" v-else><div class="cell-value">{{sourceText(j)}}<small v-if="j.retry_at" class="block">重试：{{j.retry_at}}</small></div></td>
+        <td role="cell" data-label="尝试 / 错误"><div class="cell-value">{{j.attempts??0}}<small class="block">{{j.error_type||'—'}}</small><small v-if="j.dead_reason" class="block">{{j.dead_reason}}</small></div></td>
+        <td role="cell" data-label="操作"><div class="cell-value"><button @click="props.detail('队列任务详情',j)">详情</button><button v-if="kind==='archive'&&['succeeded','dead','failed'].includes(j.status)&&!['PixivNotFoundError','PixivRestrictedError','ResourceCooldown'].includes(j.error_type)" :disabled="!!replayBusy" @click="replay(j)">重新投递</button></div></td>
       </tr></tbody>
     </table>
     <p v-if="!rows.length" class="muted">本批没有匹配任务。</p>
