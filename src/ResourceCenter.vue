@@ -53,15 +53,15 @@ onUnmounted(()=>{disposed=true;generation++})
       <input type="search" v-model="search" maxlength="128" placeholder="作品 / 作者 ID、标题、作者名">
       <button type="submit" :disabled="loading">查询</button><button type="button" @click="load()" :disabled="loading">刷新</button>
     </form>
-    <div class="table-wrap"><table>
-      <thead><tr><th>类型 / 资源</th><th>观察范围 / 状态</th><th>归档线索</th><th>失败检查</th><th>检查时间</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="row in data.items" :key="key(row)">
-        <td><strong>{{row.title||row.author_name||'标题未知'}}</strong><small class="block">{{kinds[row.resource_type]}} #{{row.resource_id}}</small><small v-if="row.author_id" class="block">{{row.author_name||'作者'}} #{{row.author_id}}</small></td>
-        <td><span class="status" :data-status="row.status==='recovered'?'succeeded':row.status==='restricted'?'failed':'retry_wait'">{{states[row.status]}}</span><small class="block">{{row.scope==='legacy:unknown'?'历史记录 · 身份未知':row.scope}}</small><small class="block">{{row.last_error_type||'—'}}</small></td>
-        <td>{{row.archived?'已有本地归档':'仅保留线索'}}<small class="block">来源 {{row.source_ids?.join('、')||'—'}}</small><small class="block">合集 {{row.series_refs?.join('、')||'—'}}</small></td>
-        <td>{{row.failure_count}} 次<small class="block">间隔 404：{{row.missing_count}}</small></td>
-        <td><small class="block">首次失败 {{date(row.first_failed_at)}}</small><small class="block">最近失败 {{date(row.last_failed_at)}}</small><small class="block">最后成功 {{date(row.last_seen_at)}}</small><small class="block">下次允许 {{date(row.next_check_at)}}</small></td>
-        <td><button v-if="row.can_recheck" :disabled="!!busy" @click="recheck(row)">{{busy===key(row)?'提交中…':'提交复查'}}</button><small v-else>仅保留 / 已恢复</small></td>
+    <div class="table-wrap"><table class="responsive-table" role="table">
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">类型 / 资源</th><th scope="col" role="columnheader">观察范围 / 状态</th><th scope="col" role="columnheader">归档线索</th><th scope="col" role="columnheader">失败检查</th><th scope="col" role="columnheader">检查时间</th><th scope="col" role="columnheader">操作</th></tr></thead>
+      <tbody role="rowgroup"><tr role="row" v-for="row in data.items" :key="key(row)">
+        <td role="cell" data-label="类型 / 资源"><div class="cell-value"><strong>{{row.title||row.author_name||'标题未知'}}</strong><small class="block">{{kinds[row.resource_type]}} #{{row.resource_id}}</small><small v-if="row.author_id" class="block">{{row.author_name||'作者'}} #{{row.author_id}}</small></div></td>
+        <td role="cell" data-label="观察范围 / 状态"><div class="cell-value"><span class="status" :data-status="row.status==='recovered'?'succeeded':row.status==='restricted'?'failed':'retry_wait'">{{states[row.status]}}</span><small class="block">{{row.scope==='legacy:unknown'?'历史记录 · 身份未知':row.scope}}</small><small class="block">{{row.last_error_type||'—'}}</small></div></td>
+        <td role="cell" data-label="归档线索"><div class="cell-value">{{row.archived?'已有本地归档':'仅保留线索'}}<small class="block">来源 {{row.source_ids?.join('、')||'—'}}</small><small class="block">合集 {{row.series_refs?.join('、')||'—'}}</small></div></td>
+        <td role="cell" data-label="失败检查"><div class="cell-value">{{row.failure_count}} 次<small class="block">间隔 404：{{row.missing_count}}</small></div></td>
+        <td role="cell" data-label="检查时间"><div class="cell-value"><small class="block">首次失败 {{date(row.first_failed_at)}}</small><small class="block">最近失败 {{date(row.last_failed_at)}}</small><small class="block">最后成功 {{date(row.last_seen_at)}}</small><small class="block">下次允许 {{date(row.next_check_at)}}</small></div></td>
+        <td role="cell" data-label="操作"><div class="cell-value"><button v-if="row.can_recheck" :disabled="!!busy" @click="recheck(row)">{{busy===key(row)?'提交中…':'提交复查'}}</button><small v-else>仅保留 / 已恢复</small></div></td>
       </tr></tbody>
     </table></div>
     <p class="muted" v-if="!data.items.length">当前筛选下没有记录。</p>
