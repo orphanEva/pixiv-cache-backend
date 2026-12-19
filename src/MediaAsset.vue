@@ -1,8 +1,8 @@
 <script setup>
 import {ref, watch, onMounted, onBeforeUnmount} from 'vue'
 import {mediaBlob} from './api'
-const props=defineProps({file:Object,video:Boolean,cover:Boolean})
-const root=ref(null),src=ref(''),error=ref(''),loading=ref(false),visible=ref(false)
+const props=defineProps({file:Object,video:Boolean,cover:Boolean,unloadOffscreen:Boolean})
+const root=ref(null),src=ref(''),error=ref(''),loading=ref(false),visible=ref(false),retainedHeight=ref(0)
 let observer, controller, generation=0
 function clear(){generation++;controller?.abort();if(src.value)URL.revokeObjectURL(src.value);src.value='';loading.value=false}
 async function load(){
@@ -15,14 +15,21 @@ async function load(){
 }
 onMounted(()=>{
   if(!('IntersectionObserver' in window)){visible.value=true;load();return}
-  observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)){visible.value=true;observer.disconnect();load()}},{rootMargin:'120px'})
+  observer=new IntersectionObserver(entries=>{
+    const near=entries.some(e=>e.isIntersecting)
+    if(near&&!visible.value){visible.value=true;if(!props.unloadOffscreen)observer.disconnect();load()}
+    else if(!near&&visible.value&&props.unloadOffscreen){
+      if(src.value)retainedHeight.value=root.value.getBoundingClientRect().height
+      visible.value=false;clear()
+    }
+  },{rootMargin:props.unloadOffscreen?'600px':'120px'})
   observer.observe(root.value)
 })
-watch(()=>props.file,load)
+watch(()=>props.file,()=>{retainedHeight.value=0;load()})
 onBeforeUnmount(()=>{observer?.disconnect();clear()})
 </script>
 <template>
-<div ref="root" :class="['asset',{cover}]">
+<div ref="root" :class="['asset',{cover}]" :style="unloadOffscreen&&!src?{minHeight:retainedHeight?retainedHeight+'px':'360px'}:undefined">
   <video v-if="src&&video" :src="src" controls playsinline loop preload="metadata"></video>
   <img v-else-if="src" :src="src" :alt="file?.filename||'归档图片'" loading="lazy" decoding="async">
   <span v-else class="asset-placeholder">{{loading?'加载中…':cover?'◇':error||'媒体暂不可用'}}</span>
