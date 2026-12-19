@@ -46,3 +46,16 @@ GROUP BY type;`, check `SHOW COLUMNS FROM sync_sources;`, and confirm the final
 schema_version is 9. Stop all application and worker processes while applying
 the scripts. If a script fails partway through, stop and inspect the changes
 before retrying; DDL cannot be rolled back as one transaction.
+
+## Optional library browse index (schema v9)
+
+Existing v9 databases may apply `v9_library_browse_index.sql` as an administrator
+after backing up and stopping the workers. It adds only the non-unique covering
+index `idx_library_browse(series_type,series_id,created_at)`. If the identical
+index already exists invisibly from an EXPLAIN experiment, it makes it visible
+instead of creating a duplicate. Fresh databases already have the index.
+The patch does not alter the schema version or work data. The API still works
+without it, but broad listing queries may be substantially slower.
+
+To roll back query-plan use without dropping the index:
+`ALTER TABLE works ALTER INDEX idx_library_browse INVISIBLE;`

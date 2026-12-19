@@ -444,9 +444,46 @@ class LibraryService:
             )
         )
         latest_cached = func.max(PixivWork.cached_at)
+        if compact and sort == "works":
+            # The author_id secondary index includes the composite primary
+            # key (work_kind, id). Count and select representative identities
+            # from that narrow index, then fetch only the page's names by PK.
+            kind_counts = (select(PixivWork.author_id, PixivWork.work_kind,
+                func.min(PixivWork.id).label("representative_id"),
+                func.count().label("works"))
+                .where(*conditions)
+                .group_by(PixivWork.author_id, PixivWork.work_kind)
+                .cte("kind_counts"))
+            ranked = (select(kind_counts.c.author_id, kind_counts.c.work_kind,
+                kind_counts.c.representative_id,
+                func.sum(kind_counts.c.works).over(
+                    partition_by=kind_counts.c.author_id).label("works"),
+                func.row_number().over(partition_by=kind_counts.c.author_id,
+                    order_by=kind_counts.c.work_kind).label("rn"))
+                .cte("ranked"))
+            page_order = ranked.c.works.asc() if order == "asc" else ranked.c.works.desc()
+            page_data = (select(ranked.c.author_id, ranked.c.work_kind,
+                ranked.c.representative_id, ranked.c.works)
+                .where(ranked.c.rn == 1)
+                .order_by(page_order, ranked.c.author_id.asc())
+                .offset((page - 1) * page_size).limit(page_size)
+                .cte("page_data"))
+            result_order = page_data.c.works.asc() if order == "asc" else page_data.c.works.desc()
+            statement = (select(page_data.c.author_id, page_data.c.works, PixivWork.author_name)
+                .select_from(page_data)
+                .join(PixivWork, (PixivWork.work_kind == page_data.c.work_kind) &
+                    (PixivWork.id == page_data.c.representative_id))
+                .order_by(result_order, page_data.c.author_id.asc()))
+            rows = (await measured("author_representatives", statement)).all()
+            return CompactAuthorList(
+                items=[CompactAuthorSummary(author_id=int(r.author_id),
+                    author_name=r.author_name or "", works=int(r.works)) for r in rows],
+                pagination=self._pagination(page, page_size, total),
+            )
+
         if compact:
-            # Default sorting only needs the existing author_id index. Fetch
-            # names for this page after grouping, without four type aggregates.
+            # Keep the historical name/date sort semantics for explicitly
+            # requested non-default sorts.
             count = func.count()
             sort_expr = {
                 "works": count,

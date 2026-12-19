@@ -214,7 +214,7 @@ async def test_compact_author_http_preserves_legacy_and_exact_pagination(archive
         await cache.get_novel(701)
         await cache.get_novel(702)
         for kind, work_id, author_id, name in (
-            ("novel", "700", "12", "Beta"), ("illust", "700", "12", "Beta"),
+            ("novel", "700", "12", "Zeta"), ("illust", "700", "12", "Beta"),
             ("novel", "701", "9", "Alpha"), ("novel", "702", "0", "Unknown"),
         ):
             w = await session.get(PixivWork, (kind, work_id))
@@ -234,13 +234,27 @@ async def test_compact_author_http_preserves_legacy_and_exact_pagination(archive
             assert result["items"] == [{"author_id": 12, "author_name": "Beta", "works": 2}]
             assert result["pagination"]["total"] == 2
             assert result["pagination"]["pages"] == 2
-            assert not any("sum(" in sql or "raw_meta" in sql or "novel_content" in sql for sql in statements)
-            assert any(r.message == "library_authors_sql" and r.phase == "author_grouped" for r in caplog.records)
+            assert not any("max(works.author_name)" in sql or "raw_meta" in sql
+                           or "novel_content" in sql for sql in statements)
+            query = next(sql for sql in statements if "page_data as" in sql)
+            assert "row_number() over" in query
+            assert "works.work_kind = page_data.work_kind" in query
+            assert "works.id = page_data.representative_id" in query
+            assert any(r.message == "library_authors_sql" and r.phase == "author_representatives" for r in caplog.records)
+            r = await client.get("/api/library/authors", params={"compact": "true", "q": "Zeta"})
+            assert r.json()["items"] == [{"author_id": 12, "author_name": "Zeta", "works": 1}]
+            r = await client.get("/api/library/authors", params={"compact": "true", "order": "asc", "page_size": 1})
+            assert r.json()["items"][0]["author_id"] == 9
+            r = await client.get("/api/library/authors", params={"compact": "true", "page": 3, "page_size": 1})
+            assert r.json()["items"] == [] and r.json()["pagination"]["total"] == 2
+            r = await client.get("/api/library/authors", params={"compact": "true", "sort": "name"})
+            assert r.json()["items"][0]["author_name"] == "Zeta"
             r = await client.get("/api/library/authors", params={"compact": "true", "q": "Alpha"})
             assert r.json()["items"] == [{"author_id": 9, "author_name": "Alpha", "works": 1}]
             r = await client.get("/api/library/authors", params={"compact": "true", "page": 2, "page_size": 1})
             assert r.json()["items"][0]["author_id"] == 9
             legacy = (await client.get("/api/library/authors")).json()["items"][0]
             assert legacy["works"] == 2 and legacy["novels"] == 1 and legacy["mangas"] == 1
+            assert legacy["author_name"] == "Zeta"
     finally:
         event.remove(engine, "before_cursor_execute", record)

@@ -758,3 +758,19 @@ GET /api/dashboard/archive-activity returns the last rolling 60 seconds and 15 o
 GET /api/jobs, /api/ops/jobs and /api/dashboard/queues/archive accept an exact numeric Pixiv ID or 32-character job ID as `lookup`. A Redis lexicographic index is built as part of the existing batched legacy protection startup pass; historical results may be partial until it completes, and expired records cannot be recovered by search. Searches are bounded to 1000 matching index entries, not a scan of the entire backlog. The media priority Stream is separate from the archive Stream. Archive success status and indexes/retention are written atomically before ACK. A forced stop leaves claimed messages pending until the configured reclaim idle period (15 minutes by default). No claim that Redis or filesystem data survives disk failure or Redis eviction. Use the compose stop grace period for normal maintenance. Manual single-work submission does not necessarily promote an already deduplicated ordinary job; the existing task may keep its queue position.
 
 Offline consistency audit: `python -m scripts.audit_archive_queue` compares retained active hashes with both Streams and delayed retry records. Read-only by default; running workers can make a live audit approximate. For confirmed orphan active hashes, stop **all** API and worker instances sharing the Redis queue, wait for heartbeat expiry, and run `python -m scripts.audit_archive_queue --repair --confirm-offline` in an isolated one-off container with the same Redis config. It republishes existing job IDs without deleting records, changing source attribution, or declaring success. A missing retry record or expired job hash is reported/not reconstructed by this command. Do not repair while workers or producers are active.
+
+## Library list performance (schema v9)
+
+The web author's compact list (default sort by work count) uses a grouped
+covering-index scan and resolves only the page's representative work names
+via the composite primary key. The representative is deterministic (first
+work namespace, then lowest work ID within that namespace), not necessarily
+the author's current nickname. The legacy detailed author response and
+explicit name/date sorts are unchanged.
+
+For existing databases, optionally apply
+[`sql/upgrades/v9_library_browse_index.sql`](sql/upgrades/v9_library_browse_index.sql)
+to add or activate the browse covering index. No automatic DDL is executed.
+For an installation with frequent archive I/O, consider
+`LIBRARY_STATS_REFRESH_SECONDS=1800` in its local .env to reduce the frequency
+of full resource statistics scans. The default remains 300 seconds.

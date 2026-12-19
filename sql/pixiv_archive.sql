@@ -72,6 +72,7 @@ CREATE TABLE works (
   KEY idx_author_id (author_id),
   KEY idx_remote_update_at (remote_update_at),
   KEY idx_series_lookup (series_type,series_id,series_order),
+  KEY idx_library_browse (series_type,series_id,created_at),
   CONSTRAINT fk_works_series FOREIGN KEY (series_type,series_id) REFERENCES series(type,id) ON DELETE RESTRICT,
   CONSTRAINT chk_work_series_pair CHECK ((series_id IS NULL AND series_type IS NULL) OR (series_id IS NOT NULL AND series_type IS NOT NULL)),
   CONSTRAINT chk_work_series_kind CHECK (series_type IS NULL OR (series_type='novel' AND type='novel') OR (series_type='manga' AND type='manga'))
