@@ -100,7 +100,12 @@ async def test_redis_failure_returns_stale_previous(monkeypatch, fake):
     assert (await c.read()).stale
 
 
-async def test_grouped_statistics_uses_nine_statements():
+@pytest.mark.parametrize(("version_rows", "expected_versions"), [
+    ([], 0),
+    ([("novel", 7)], 7),
+    ([("illust", 5), ("novel", 7)], 12),
+])
+async def test_grouped_statistics_uses_nine_statements(version_rows, expected_versions):
     class Result:
         def all(self):
             return [(WorkType.NOVEL, WorkStatus.ACTIVE, 2),
@@ -112,13 +117,20 @@ async def test_grouped_statistics_uses_nine_statements():
         def one(self):
             return (0, 0)
 
-    session = SimpleNamespace(execute=AsyncMock(side_effect=[Result() for _ in range(9)]))
+    results = [Result() for _ in range(9)]
+    results[4] = SimpleNamespace(all=lambda: version_rows)
+    session = SimpleNamespace(execute=AsyncMock(side_effect=results))
     result = await LibraryService(session).stats()
     assert result.works_total == 3
     assert result.works_by_type["novel"] == 2
     assert result.works_by_status["active"] == 3
+    assert result.versions == expected_versions
     assert session.execute.await_count == 9
     assert "GROUP BY" in str(session.execute.call_args_list[0].args[0])
+    from sqlalchemy.dialects import mysql
+    history_sql = str(session.execute.call_args_list[4].args[0].compile(dialect=mysql.dialect()))
+    assert "FROM work_history" in history_sql
+    assert "GROUP BY work_history.work_kind" in history_sql
 
 
 def test_auth_check_respects_middleware(monkeypatch):

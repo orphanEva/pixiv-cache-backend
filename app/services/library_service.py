@@ -711,9 +711,12 @@ class LibraryService:
         series = (
             await measured("series", select(func.count()).select_from(Series))
         ).scalar_one()
-        versions = (
-            await measured("versions", select(func.count()).select_from(PixivVersion))
-        ).scalar_one()
+        # Use the existing uk_work_version covering index rather than MySQL's
+        # plain COUNT(*) path on the large history table.
+        version_rows = (await measured("versions_grouped", select(
+            PixivVersion.work_kind, func.count()
+        ).group_by(PixivVersion.work_kind))).all()
+        versions = sum(int(count) for _, count in version_rows)
         current_files, current_bytes = (
             await measured("current_files", select(
                     func.count(CurrentFile.id),
