@@ -40,3 +40,11 @@ Update backend first (new GET /api/library/browse and /api/library/series/{type}
 ## Mobile layout
 
 At widths of 760px and below, the same web frontend uses four bottom navigation entries, a More menu, collapsible filters, two-column covers, focused reading controls and labeled management cards. Desktop layout and existing API behavior are retained. This is a responsive mobile web UI, not a native Android/iOS package. No backend migration or deployment change is required.
+
+### Queue-first login and resource statistics
+
+This branch preserves the mobile layout. Deploy the corresponding backend branch
+`codex/library-stats-snapshot` first (the new web login uses `/api/auth/check`).
+After login, the archive queue opens by default with 20 items per page. Resource
+statistics are opened from the separate navigation item; a background refresh
+keeps any previous snapshot visible, and failures do not sign the user out.

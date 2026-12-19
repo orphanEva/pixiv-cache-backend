@@ -4,7 +4,7 @@ import { api, query } from './api'
 import ArchiveActivity from './ArchiveActivity.vue'
 import ArchiveSubmit from './ArchiveSubmit.vue'
 const props = defineProps({detail: Function})
-const kind=ref('sync'), status=ref('running'), page=ref(1), cursor=ref('0'), previous=ref([])
+const kind=ref('archive'), status=ref('running'), page=ref(1), cursor=ref('0'), previous=ref([])
 const data=ref(null), error=ref(''), loading=ref(false), auto=ref(true), updated=ref('')
 const lookup=ref(''), appliedLookup=ref(''), replayBusy=ref('')
 let timer, generation=0, disposed=false
@@ -52,7 +52,7 @@ async function load(silent=false){
   const token=++generation
   loading.value=true;error.value=''
   try {
-    const d=await api(query('/api/dashboard/queues/'+kind.value, {status:status.value,...(kind.value==='sync'?{cursor:cursor.value}:{page:page.value,page_size:30,lookup:appliedLookup.value})}))
+    const d=await api(query('/api/dashboard/queues/'+kind.value, {status:status.value,...(kind.value==='sync'?{cursor:cursor.value}:{page:page.value,page_size:20,lookup:appliedLookup.value})}))
     if(!disposed && token===generation){data.value=d;updated.value=new Date().toLocaleTimeString()}
   } catch(e){if(!disposed && token===generation)error.value=e.message}
   finally{if(!disposed && token===generation)loading.value=false}

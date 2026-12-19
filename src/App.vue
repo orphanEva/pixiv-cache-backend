@@ -6,13 +6,14 @@ import ArchiveActivity from './ArchiveActivity.vue'
 import ArchiveSubmit from './ArchiveSubmit.vue'
 import ResourceCenter from './ResourceCenter.vue'
 import LibraryBrowser from './LibraryBrowser.vue'
-const nav={library:'资料库',authors:'作者',series:'合集索引',overview:'系统概览',sources:'同步来源',relations:'作者关系',queues:'任务队列',resources:'失效资源',works:'归档明细',jobs:'归档任务',media:'媒体任务',ai:'AI 处理',logs:'运行日志'}
+import LibraryStatistics from './LibraryStatistics.vue'
+const nav={library:'资料库',authors:'作者',series:'合集索引',overview:'系统概览',statistics:'资源统计',sources:'同步来源',relations:'作者关系',queues:'任务队列',resources:'失效资源',works:'归档明细',jobs:'归档任务',media:'媒体任务',ai:'AI 处理',logs:'运行日志'}
 const browserKey=ref(0)
 const mobileMore=ref(false)
 const mobilePrimary=[['library','资料库','▤'],['authors','作者','♙'],['queues','队列','≡']]
 const mobileExtra=Object.entries(nav).filter(([key])=>!mobilePrimary.some(([id])=>id===key))
 const isExtraView=computed(()=>mobileExtra.some(([key])=>key===view.value))
-const password=ref(''),logged=ref(false),view=ref('library'),error=ref(''),notice=ref(''),busy=ref(false)
+const password=ref(''),logged=ref(false),view=ref('queues'),error=ref(''),notice=ref(''),busy=ref(false)
 const page=ref(1),q=ref(''),type=ref(''),status=ref(''),author=ref(''),series=ref(''),seriesType=ref(''),body=ref(false),component=ref('api'),level=ref('')
 const data=ref(null), selected=ref([]),annotation=ref('manual'),audio=ref('manual'),modal=ref(null),detailTitle=ref(''),detailBody=ref('')
 let generation=0,authGeneration=0
@@ -23,14 +24,14 @@ const pagination=computed(()=>data.value?.pagination)
 const typeOptions=computed(()=>view.value==='series'?['novel','manga']:['novel','manga','illust','ugoira'])
 const baseParams=()=>({page:page.value,page_size:size,q:q.value})
 const bytes=n=>Number.isFinite(n)?(n/1073741824).toFixed(2)+' GiB':'—'
-const metrics=computed(()=>{const s=data.value?.stats??{},o=data.value?.ops??{};return [['作品',s.works_total],['小说',s.works_by_type?.novel??0],['作者',s.authors],['合集',s.series],['归档容量',bytes(s.archive_storage_bytes)],['剩余空间',bytes(o.storage?.free_bytes)],['MySQL',o.checks?.mysql?'正常':'异常'],['Redis',o.checks?.redis?'正常':'异常'],['Schema',o.schema?.actual]]})
+const metrics=computed(()=>{const o=data.value?.ops??{};return [['剩余空间',bytes(o.storage?.free_bytes)],['MySQL',o.checks?.mysql?'正常':'异常'],['Redis',o.checks?.redis?'正常':'异常'],['Schema',o.schema?.actual]]})
 async function load(){
-  if(!logged.value||['queues','library','resources'].includes(view.value))return
+  if(!logged.value||['queues','library','resources','statistics'].includes(view.value))return
   const token=++generation,v=view.value
   busy.value=true;error.value='';selected.value=[]
   try {
     let d
-    if(v==='overview'){const [stats,ops]=await Promise.all([api('/api/library/stats'),api('/api/ops/status')]);d={stats,ops}}
+    if(v==='overview'){d={ops:await api('/api/ops/status')}}
     else if(v==='works')d=await api(query('/api/library/works',{...baseParams(),type:type.value,author_id:author.value,series_id:series.value,series_type:seriesType.value,search_novel_text:body.value}))
     else if(v==='authors'||v==='series')d=await api(query('/api/library/'+v,{...baseParams(),...(v==='series'?{type:type.value}:{})}))
     else if(v==='sources'){const list=(await api('/api/sync/sources')).sources??[];d={items:list.slice((page.value-1)*size,page.value*size),pagination:{page:page.value,total:list.length,pages:Math.ceil(list.length/size)}}}
@@ -44,7 +45,7 @@ async function load(){
 function go(v,filters={}){mobileMore.value=false;if(window.matchMedia('(max-width: 760px)').matches)window.scrollTo({top:0,behavior:'auto'});generation++;if(v==='library')browserKey.value++;busy.value=false;view.value=v;page.value=1;q.value='';type.value=filters.type??'';status.value='';author.value=filters.author??'';series.value=filters.series??'';seriesType.value=filters.seriesType??'';body.value=false;data.value=null;selected.value=[];error.value='';notice.value='';load()}
 function search(){page.value=1;load()}
 function turn(n){page.value+=n;load()}
-async function login(){const token=++authGeneration;setKey(password.value);password.value='';error.value='';busy.value=true;try{await api('/api/library/stats');if(token===authGeneration){logged.value=true;go('library')}}catch(e){if(token===authGeneration){setKey('');error.value=e.message;busy.value=false}}}
+async function login(){const token=++authGeneration;setKey(password.value);password.value='';error.value='';busy.value=true;try{await api('/api/auth/check');if(token===authGeneration){logged.value=true;go('queues')}}catch(e){if(token===authGeneration){setKey('');error.value=e.message;busy.value=false}}}
 function logout(){mobileMore.value=false;authGeneration++;generation++;setKey('');logged.value=false;busy.value=false;data.value=null;selected.value=[];password.value='';error.value='';notice.value='';detailBody.value='';modal.value?.close()}
 onBeforeUnmount(logout)
 async function run(fn,message){const token=authGeneration;try{if(message&&!window.confirm(message))return;await fn(token)}catch(e){if(token===authGeneration)error.value=e.message}}
@@ -79,6 +80,7 @@ const taskPath=j=>(view.value==='media'?'/api/media-jobs/':'/api/ops/jobs/')+enc
 <LibraryBrowser v-if="view==='library'" :key="browserKey" :initial-author="author" :initial-type="type" :initial-series="series" :initial-series-type="seriesType"/>
 <QueueCenter v-else-if="view==='queues'" :detail="detail"/>
 <ResourceCenter v-else-if="view==='resources'"/>
+<LibraryStatistics v-else-if="view==='statistics'"/>
 <template v-else>
 <h2>{{nav[view]}}</h2>
 <ArchiveActivity v-if="view==='overview'"/>

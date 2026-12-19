@@ -1,9 +1,9 @@
 name: web-ci
 on:
   push:
-    branches: [pixiv-cache-web]
+    branches: [pixiv-cache-web, codex/mobile-app-layout, codex/web-queue-first-stats]
   pull_request:
-    branches: [pixiv-cache-web]
+    branches: [pixiv-cache-web, codex/mobile-app-layout, codex/web-queue-first-stats]
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -13,4 +13,5 @@ jobs:
         with:
           node-version: '22'
       - run: npm install --no-audit --no-fund
+      - run: npm test
       - run: npm run build
