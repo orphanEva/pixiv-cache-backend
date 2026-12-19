@@ -2,6 +2,7 @@
 import {ref,computed,nextTick,onBeforeUnmount} from 'vue'
 import {api,query} from './api'
 import MediaAsset from './MediaAsset.vue'
+import NovelReader from './NovelReader.vue'
 const props=defineProps({initialAuthor:String,initialType:String,initialSeries:String,initialSeriesType:String})
 const types=[['','全部'],['novel','小说'],['illust','插画'],['manga','漫画'],['ugoira','动图 / 视频']]
 const type=ref(props.initialType||''),grouping=ref('all'),q=ref(''),tag=ref(''),author=ref(props.initialAuthor||''),searchText=ref(false)
@@ -105,7 +106,7 @@ initialize()
       <p v-if="!work.accessible" class="error">当前作品不可访问。</p>
       <template v-else-if="work.type==='novel'">
         <div class="toolbar reader-settings"><label>阅读主题 <select v-model="readerTheme"><option value="night">夜间</option><option value="paper">纸张</option><option value="light">浅色</option></select></label><label>字号 <select v-model.number="font"><option :value="16">小</option><option :value="20">中</option><option :value="24">大</option><option :value="28">特大</option></select></label><button @click="stage('annotate',[work.pixiv_id])">登记打标</button><button @click="stage('audio',[work.pixiv_id])">登记音频</button></div>
-        <article :class="['reader','reader-'+readerTheme,'font-'+font]">{{work.novel_content??'暂无本地正文'}}</article>
+        <NovelReader :key="work.pixiv_id" :class="['reader','reader-'+readerTheme,'font-'+font]" :content="work.novel_content" :files="work.current_files"/>
         <div v-if="series" class="toolbar reader-footer"><button @click="nextChapter(-1);top()">上一章</button><button @click="back">目录</button><button @click="nextChapter(1);top()">下一章</button></div>
       </template>
       <template v-else-if="work.type==='ugoira'">

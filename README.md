@@ -48,3 +48,10 @@ This branch preserves the mobile layout. Deploy the corresponding backend branch
 After login, the archive queue opens by default with 20 items per page. Resource
 statistics are opened from the separate navigation item; a background refresh
 keeps any previous snapshot visible, and failures do not sign the user out.
+
+### 小说正文阅读
+
+阅读器支持 Pixiv 正文的章节、分页标记、页内跳转、外链、注音、粗体、斜体、
+强调标记与内嵌插图。插图仅从该作品当前版本已注册的本地文件加载，支持按需加载、
+离屏释放和点击放大；未归档或不可用时显示占位信息。旧小说可使用“刷新归档”
+或后端的分批补全工具；纯文本和未知标记仍可正常阅读。
