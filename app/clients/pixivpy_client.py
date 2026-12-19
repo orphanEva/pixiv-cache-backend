@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import httpx
 import logging
 import re
 import time
@@ -10,6 +11,7 @@ from pixivpy3 import AppPixivAPI
 from requests.exceptions import RequestException
 
 from app.clients.base import PixivClient
+from app.clients.novel_images import references, resolve_assets, image_version_token
 from app.clients.pixiv_mapper import (
     apply_ugoira_metadata,
     build_illust_snapshot,
@@ -476,7 +478,7 @@ class PixivPyClient(PixivClient):
             novel = detail.get('novel') if isinstance(detail, dict) and 'novel' in detail else detail
             require_public_work(novel)
             text = await self._call(self.api.novel_text, pixiv_id)
-            return build_novel_snapshot(novel, text, pixiv_id)
+            return await self._with_novel_images(build_novel_snapshot(novel, text, pixiv_id), text)
         # gather() is kept so callers do not depend on ordering, while _api_lock
         # guarantees the shared PixivPy instance itself is never used concurrently.
         detail_result, text_result = await asyncio.gather(
@@ -485,7 +487,51 @@ class PixivPyClient(PixivClient):
         )
         detail = to_dict(detail_result)
         novel = detail.get("novel") if isinstance(detail, dict) and "novel" in detail else detail
-        return build_novel_snapshot(novel, text_result, pixiv_id)
+        return await self._with_novel_images(build_novel_snapshot(novel, text_result, pixiv_id), text_result)
+
+    async def _with_novel_images(self, snapshot: RemoteSnapshot, text_payload) -> RemoteSnapshot:
+        refs = references(snapshot.text_content or "")
+        if not refs:
+            return snapshot
+        snapshot.novel_text_version_token = snapshot.version_token
+        snapshot.metadata = dict(snapshot.metadata)
+        snapshot.metadata["archive_novel_text_token"] = snapshot.novel_text_version_token
+        snapshot.metadata["archive_novel_image_names"] = []
+        raw = to_dict(text_payload)
+        uploaded = raw.get("textEmbeddedImages") if isinstance(raw, dict) else None
+        uploaded = dict(uploaded) if isinstance(uploaded, dict) else {}
+        inserted = {}
+        upload_ids = [identifier for kind, identifier in refs if kind == "uploadedimage"]
+        insert_ids = [identifier for kind, identifier in refs if kind == "pixivimage"]
+        if any(identifier not in uploaded for identifier in upload_ids) or insert_ids:
+            try:
+                async with self._credentials_lock:
+                    include_cookie = False
+                    generation = self.web._cookie_generation
+                    if not self.public_only and self.web.configured:
+                        app_id = str(await self.get_authenticated_user_id())
+                        web_id = (await self.web.get_session_identity())["user_id"]
+                        include_cookie = app_id == web_id
+                    if self.web._cookie_generation != generation:
+                        return snapshot
+                    if any(identifier not in uploaded for identifier in upload_ids):
+                        uploaded.update(await self.web.novel_embedded_images(
+                            snapshot.pixiv_id, snapshot.text_content or "", include_cookie=include_cookie))
+                    if insert_ids:
+                        inserted = await self.web.novel_inserted_images(
+                            snapshot.pixiv_id, insert_ids, include_cookie=include_cookie)
+                    if self.web._cookie_generation != generation:
+                        return snapshot
+            except (PixivRemoteError, httpx.HTTPError, ValueError) as exc:
+                logger.warning("novel_inline_metadata_unavailable", extra={
+                    "pixiv_id": snapshot.pixiv_id, "error_type": type(exc).__name__})
+        snapshot.assets = resolve_assets(snapshot.text_content or "", uploaded, inserted)
+        snapshot.version_token = image_version_token(snapshot.novel_text_version_token, snapshot.assets)
+        snapshot.metadata["archive_novel_image_names"] = [asset.filename for asset in snapshot.assets]
+        if len(snapshot.assets) != len(refs):
+            logger.info("novel_inline_images_partial", extra={
+                "pixiv_id": snapshot.pixiv_id, "expected": len(refs), "resolved": len(snapshot.assets)})
+        return snapshot
 
     async def ensure_bookmarked(
         self, pixiv_id: int, work_type: WorkType, *, restrict: str = 'private',

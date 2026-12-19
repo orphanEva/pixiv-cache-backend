@@ -267,6 +267,7 @@ class PixivWebClient:
         *,
         referer: str = "https://www.pixiv.net/",
         include_cookie: bool = True,
+        follow_redirects: bool = True,
     ) -> dict[str, Any]:
         headers = self._headers(referer)
         if not include_cookie:
@@ -275,7 +276,7 @@ class PixivWebClient:
         async with httpx.AsyncClient(
             base_url="https://www.pixiv.net",
             headers=headers,
-            follow_redirects=True,
+            follow_redirects=follow_redirects,
             timeout=httpx.Timeout(self.settings.download_timeout_seconds),
             transport=self._transport,
         ) as client:
@@ -291,6 +292,35 @@ class PixivWebClient:
         if not isinstance(payload, dict):
             raise ValueError("Pixiv Web API returned a non-object JSON response")
         return payload
+
+    async def novel_embedded_images(self, pixiv_id: int, text: str, *,
+                                    include_cookie: bool) -> dict:
+        payload = await self._get_json(f"/ajax/novel/{pixiv_id}",
+            referer=f"https://www.pixiv.net/novel/show.php?id={pixiv_id}",
+            include_cookie=include_cookie, follow_redirects=False)
+        body = payload.get("body")
+        if payload.get("error") or not isinstance(body, dict):
+            return {}
+        # Do not attach image metadata from a different/newly edited novel.
+        if str(body.get("id")) != str(pixiv_id) or body.get("content") != text:
+            return {}
+        images = body.get("textEmbeddedImages")
+        return images if isinstance(images, dict) else {}
+
+    async def novel_inserted_images(self, pixiv_id: int, identifiers: list[str], *,
+                                    include_cookie: bool) -> dict:
+        from urllib.parse import urlencode
+        result = {}
+        for start in range(0, len(identifiers), 30):
+            batch = identifiers[start:start + 30]
+            query = urlencode([(f"id[{i}]", value) for i, value in enumerate(batch)])
+            payload = await self._get_json(f"/ajax/novel/{pixiv_id}/insert_illusts?{query}",
+                referer=f"https://www.pixiv.net/novel/show.php?id={pixiv_id}",
+                include_cookie=include_cookie, follow_redirects=False)
+            body = payload.get("body")
+            if not payload.get("error") and isinstance(body, dict):
+                result.update({key: body[key] for key in batch if key in body})
+        return result
 
     async def check_auth(self) -> AuthProbe:
         if not self.configured:

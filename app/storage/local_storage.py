@@ -20,6 +20,7 @@ from app.core.errors import ArchiveMaintenanceError, ArchiveStorageError, PixivU
 from app.core.maintenance import get_current_writer, require_writer_alive
 from app.core.pixiv_rate_limit import PixivRateLimiter, response_is_challenge
 from app.models.work import WorkType
+from app.clients.novel_images import safe_image_url, image_version_token
 from app.schemas.pixiv import RemoteSnapshot, UgoiraFrame
 
 logger = logging.getLogger(__name__)
@@ -175,7 +176,7 @@ class LocalStorage:
         target.mkdir(parents=True, exist_ok=False)
         try:
             if snapshot.work_type == WorkType.NOVEL:
-                return str(target), self._write_novel(snapshot, target)
+                return str(target), await self._write_novel_with_images(snapshot, target)
             if snapshot.work_type == WorkType.UGOIRA:
                 return str(target), await self._write_ugoira(snapshot, target)
             return str(target), await self._write_images(snapshot, target)
@@ -191,6 +192,41 @@ class LocalStorage:
         return [self._asset(
             0, "novel_txt", path, hashlib.sha256(data).hexdigest(), len(data), None
         )]
+
+    async def _write_novel_with_images(self, snapshot: RemoteSnapshot, target: Path) -> list[dict]:
+        files = self._write_novel(snapshot, target)
+        if not snapshot.novel_text_version_token:
+            return files
+        saved = []
+        if snapshot.assets:
+            async with self._http_client() as client:
+                for asset in snapshot.assets:
+                    if (not safe_image_url(asset.url) or Path(asset.filename).name != asset.filename
+                            or not asset.filename.startswith("novel-")):
+                        continue
+                    path = target / asset.filename
+                    try:
+                        sha, size = await self._download_stream(client, asset.url, path,
+                            require_image=True, allowed_content_types=("image/jpeg", "image/png",
+                                "image/gif", "image/webp"), max_bytes=self.settings.max_asset_bytes,
+                            follow_redirects=False)
+                        if not size:
+                            path.unlink(missing_ok=True)
+                            continue
+                    except (httpx.HTTPError, ValueError, PixivUnavailableError) as exc:
+                        logger.warning("novel_inline_download_unavailable", extra={
+                            "pixiv_id": snapshot.pixiv_id, "page_index": asset.page_index,
+                            "error_type": type(exc).__name__})
+                        # A rate limit or challenge should not trigger more downloads.
+                        if isinstance(exc, PixivUnavailableError) or (
+                            isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429):
+                            break
+                        continue
+                    saved.append(asset)
+                    files.append(self._asset(asset.page_index, "image", path, sha, size, asset.url))
+        snapshot.version_token = image_version_token(snapshot.novel_text_version_token, saved)
+        snapshot.metadata["archive_novel_image_names"] = [asset.filename for asset in saved]
+        return files
 
     async def remote_images_match(self, snapshot: RemoteSnapshot, existing_assets) -> bool:
         """Deep-check remote still-image bytes against the current archived hashes."""
@@ -524,12 +560,13 @@ class LocalStorage:
         require_image: bool = False,
         allowed_content_types: tuple[str, ...] = (),
         max_bytes: int,
+        follow_redirects: bool | None = None,
     ) -> tuple[str, int]:
         part = path.with_name(path.name + ".part")
         sha = hashlib.sha256()
         size = 0
         try:
-            async with client.stream("GET", url) as response:
+            async with client.stream("GET", url, **({"follow_redirects": follow_redirects} if follow_redirects is not None else {})) as response:
                 response.raise_for_status()
                 content_type = (response.headers.get("content-type") or "").split(";", 1)[0].lower()
                 if require_image and content_type and not content_type.startswith("image/"):

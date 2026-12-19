@@ -774,3 +774,26 @@ to add or activate the browse covering index. No automatic DDL is executed.
 For an installation with frequent archive I/O, consider
 `LIBRARY_STATS_REFRESH_SECONDS=1800` in its local .env to reduce the frequency
 of full resource statistics scans. The default remains 300 seconds.
+
+### 小说正文插图归档
+
+带 `[uploadedimage:ID]` 或 `[pixivimage:ID[-页码]]` 的小说在正常归档/刷新时，
+仅解析该小说返回的插图映射，遵守引用插图的可见性；图片保存在对应小说版本目录，
+正文 `novel.txt` 与数据库原文不改写。读取本地归档无需请求 Pixiv。
+若画像元数据或单张下载失败，仍保留正文及成功获取的图片；相同正文的已有插图
+不会因为临时失败而从当前版本丢失。未解决的引用会在之后刷新时重新尝试。
+无需新表、索引或数据库迁移。
+
+单篇旧小说可通过现有作品刷新入口重新归档。批量补全默认只预览，按字符串 ID
+排序分批检查仍处于 active 状态、正文有插图标记的小说，且仅排队缺少插图记录的作品：
+
+```sh
+docker compose exec api python -m scripts.backfill_novel_images --limit 100
+docker compose exec api python -m scripts.backfill_novel_images --limit 100 --apply
+# 按命令打印的 Next cursor 继续下一批：
+docker compose exec api python -m scripts.backfill_novel_images --limit 100 --after-id 123456 --apply
+```
+
+补全沿用正常归档队列、账号和限流，不修改收藏、不覆盖历史版本。未获授权、已删除或
+不可访问的插图可能持续缺失；不要为这些作品无限重复排队。此工具检查的是数据库记录，
+不是磁盘完整性审计。

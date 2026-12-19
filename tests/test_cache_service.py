@@ -121,3 +121,36 @@ async def test_cache_create_validate_update_stale_and_immutable_history(tmp_path
         assert [v.version for v in history.versions] == [2, 1]
     finally:
         settings.storage_root, settings.remote_check_ttl_seconds = old_root, old_ttl
+
+@pytest.mark.asyncio
+async def test_novel_inline_retry_does_not_create_duplicate_or_downgrade(tmp_path, monkeypatch):
+    from app.clients.novel_images import resolve_assets, image_version_token
+    from app.core.config import get_settings
+    import httpx
+    monkeypatch.setattr(get_settings(), "storage_root", tmp_path)
+    monkeypatch.setattr(get_settings(), "storage_min_free_bytes", 0)
+    monkeypatch.setattr(get_settings(), "remote_check_ttl_seconds", 0)
+    body = "[uploadedimage:12]"
+    assets = resolve_assets(body, {"12": {"urls": {"original": "https://i.pximg.net/a.png"}}}, {})
+    base = "a" * 64
+    def make(resolved):
+        return RemoteSnapshot(pixiv_id=123, work_type=WorkType.NOVEL, text_content=body,
+            version_token=image_version_token(base, resolved), novel_text_version_token=base,
+            assets=resolved, metadata={"archive_novel_text_token":base,
+                "archive_novel_image_names":[a.filename for a in resolved]})
+    service = MemoryCacheService(FakeSession(), FakePixiv([make([]), make(assets), make(assets), make([])]),
+        redis_client=FakeRedis())
+    fail = True
+    async def download(client, url, path, **kwargs):
+        if fail:
+            raise httpx.ReadTimeout("temporary")
+        path.write_bytes(b"image")
+        return "a"*64, 5
+    monkeypatch.setattr(service.storage, "_download_stream", download)
+    assert (await service.get_novel(123)).version == 1
+    assert (await service.get_novel(123)).version == 1
+    fail = False
+    assert (await service.get_novel(123)).version == 2
+    assert (await service.get_novel(123)).version == 2
+    assert len(service.session.work.current_files) == 2
+    assert (tmp_path / "novel/123/versions/1/novel.txt").read_text() == body

@@ -262,7 +262,7 @@ class CacheService:
                         )
                     raise
 
-            if token_unchanged and binary_unchanged:
+            async def validated():
                 if ledger:
                     await ledger.recovered(work_kind, work_id, scope_for(self.client), archived=True)
                 # 系列关系可能调整但作品内容指纹不变；不能因此漏掉关联更新。
@@ -284,8 +284,25 @@ class CacheService:
                 work.last_checked_at = now_utc()
                 lock.ensure_alive()
                 await self.session.commit()
-                work = await self._load(pixiv_id, work_type)
-                return self._to_response(work, "local-validated")
+                validated_work = await self._load(pixiv_id, work_type)
+                return self._to_response(validated_work, "local-validated")
+
+            def preserve_inline_assets():
+                # An unavailable optional image must not downgrade an otherwise
+                # unchanged archived novel. Retry on a later refresh.
+                if not work or not snapshot.novel_text_version_token:
+                    return False
+                old = work.metadata_json or {}
+                old_names = set(old.get("archive_novel_image_names") or [])
+                new_names = set(snapshot.metadata.get("archive_novel_image_names") or [])
+                if (old.get("archive_novel_text_token") == snapshot.novel_text_version_token
+                        and old_names - new_names and work.status == WorkStatus.ACTIVE):
+                    snapshot.metadata["archive_novel_image_names"] = sorted(old_names)
+                    return True
+                return False
+
+            if (token_unchanged and binary_unchanged) or preserve_inline_assets():
+                return await validated()
 
             if token_unchanged and not binary_unchanged:
                 logger.info(
@@ -314,6 +331,12 @@ class CacheService:
                     lock.ensure_alive()
                     self.storage.quarantine_uncommitted_version(snapshot.work_type, pixiv_id, new_no)
                 storage_path, assets = await self.storage.materialize(snapshot, new_no)
+                if snapshot.novel_text_version_token and work and (
+                        work.version_token == snapshot.version_token or preserve_inline_assets()):
+                    lock.ensure_alive()
+                    shutil.rmtree(Path(storage_path))
+                    storage_path = ""
+                    return await validated()
                 now = now_utc()
                 meta = snapshot.metadata
                 # Series must exist BEFORE any pending work can autoflush.

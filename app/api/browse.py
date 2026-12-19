@@ -95,7 +95,7 @@ async def browse(page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le
         candidate = aliased(W)
         has_cover = exists(select(1).select_from(F).where(
             F.work_kind == candidate.work_kind, F.work_id == candidate.id,
-            F.file_type.in_(COVER_TYPES)))
+            F.file_type.in_(COVER_TYPES), or_(candidate.work_kind != "novel", F.file_type != "image")))
         first = (select(candidate.id).where(candidate.series_type == S.type,
             candidate.series_id == S.id, candidate.status.in_(READABLE), has_cover)
             .order_by(candidate.series_order.is_(None), candidate.series_order, candidate.id)
@@ -121,7 +121,7 @@ async def browse(page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le
         # relationship collections are loaded. One indexed LIMIT 1 per work.
         f = aliased(F)
         first_file = (select(f.id).where(f.work_kind == W.work_kind, f.work_id == W.id,
-            f.file_type.in_(COVER_TYPES), W.status.in_(READABLE))
+            f.file_type.in_(COVER_TYPES), or_(W.work_kind != "novel", f.file_type != "image"), W.status.in_(READABLE))
             .order_by(f.page_index, f.file_type).limit(1).correlate(W).scalar_subquery())
         data = (await measured("work_metadata_and_covers", select(W, F)
             .outerjoin(F, F.id == first_file)
