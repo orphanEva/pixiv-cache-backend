@@ -12,6 +12,7 @@ from app.models.work import PixivWork, WorkStatus, WorkType
 from app.schemas.library import (
     AuthorList,
     AuthorSummary,
+    CompactAuthorList,
     LibraryHistory,
     LibraryStatsSnapshot,
     LibraryVersion,
@@ -191,7 +192,7 @@ async def verify_work_integrity(
     return result
 
 
-@router.get("/authors", response_model=AuthorList)
+@router.get("/authors", response_model=AuthorList | CompactAuthorList)
 async def list_authors(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
@@ -200,6 +201,7 @@ async def list_authors(
         "works", "name", "latest_remote_at", "latest_cached_at"
     ] = Query("works"),
     order: Literal["asc", "desc"] = Query("desc"),
+    compact: bool = False,
     session: AsyncSession = Depends(get_session),
 ):
     return await service(session).list_authors(
@@ -208,6 +210,7 @@ async def list_authors(
         q=q,
         sort=sort,
         order=order,
+        compact=compact,
     )
 
 

@@ -1,15 +1,17 @@
 """Read-only local browsing; aggregation precedes pagination."""
+import logging
+import time
 from math import ceil
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import String, and_, case, cast, exists, func, literal, or_, select, tuple_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, load_only, raiseload
 
 from app.core.security import cache_read_allowed
 from app.db.session import get_session
-from app.models.work import PixivWork as W, Series as S, SeriesMember as M, Tag, WorkTagRelation as WT, WorkType
+from app.models.work import CurrentFile as F, PixivWork as W, Series as S, SeriesMember as M, Tag, WorkTagRelation as WT, WorkType
 from app.services.library_service import LibraryService
 
 router = APIRouter(prefix="/api/library", tags=["browse"])
@@ -43,11 +45,17 @@ def group_query(kind=None, q=None, author_id=None, tag=None, grouping="all", sea
     if tag:
         conditions.append(exists(select(1).select_from(WT).join(Tag, Tag.id == WT.tag_id)
             .where(WT.work_kind == W.work_kind, WT.work_id == W.id, Tag.name == tag)))
-    return (select(entity.label("entity"), namespace.label("namespace"), identifier.label("identifier"),
-                   func.max(W.cached_at).label("recent"), func.min(W.id).label("representative"),
-                   func.min(W.work_kind).label("representative_kind"))
-            .select_from(W).outerjoin(S, and_(S.id == W.series_id, S.type == W.series_type))
-            .where(*conditions).group_by("entity", "namespace", "identifier"))
+    stmt = select(entity.label("entity"), namespace.label("namespace"), identifier.label("identifier"),
+                  func.max(W.cached_at).label("recent")).select_from(W)
+    if q:
+        stmt = stmt.outerjoin(S, and_(S.id == W.series_id, S.type == W.series_type))
+    return stmt.where(*conditions).group_by("entity", "namespace", "identifier")
+
+
+COVER_TYPES = ("image", "cover", "novel_cover", "thumbnail")
+# Keep the SQL prefilter in sync with cache_read_allowed. The actual media
+# URL is still validated by LibraryService._file and the media endpoint.
+READABLE = ("active", "unavailable", "error")
 
 
 @router.get("/browse")
@@ -57,42 +65,94 @@ async def browse(page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le
                  tag: str | None = Query(None, max_length=128),
                  grouping: Literal["all", "series", "standalone"] = "all",
                  search_text: bool = False, session: AsyncSession = Depends(get_session)):
+    async def measured(phase, statement):
+        started = time.monotonic()
+        try:
+            return await session.execute(statement)
+        finally:
+            logging.getLogger(__name__).info("library_browse_sql", extra={
+                "phase": phase, "duration_ms": round((time.monotonic() - started) * 1000, 2),
+            })
+
     groups = group_query(kind, q, author_id, tag, grouping, search_text).subquery()
-    total = (await session.execute(select(func.count()).select_from(groups))).scalar_one()
-    rows = (await session.execute(select(groups).order_by(groups.c.recent.desc(), groups.c.entity,
-             groups.c.namespace, groups.c.identifier).offset((page-1)*page_size).limit(page_size))).mappings().all()
-    keys = [(r["representative_kind"], r["representative"]) for r in rows]
+    # One grouped scan for both exact total and page. Only an empty deep page
+    # needs a separate count, since no row is available to carry the total.
+    rows = (await measured("page_groups", select(groups, func.count().over().label("total"))
+        .order_by(groups.c.recent.desc(), groups.c.entity, groups.c.namespace, groups.c.identifier)
+        .offset((page-1)*page_size).limit(page_size))).mappings().all()
+    total = rows[0]["total"] if rows else (
+        (await measured("total_count", select(func.count()).select_from(groups))).scalar_one()
+        if page > 1 else 0)
+    keys = [(r["namespace"], r["identifier"]) for r in rows if r["entity"] == "work"]
     series_keys = [(r["namespace"], r["identifier"]) for r in rows if r["entity"] == "series"]
-    works = {}
-    if keys:
-        works = {(w.work_kind, w.id): w for w in (await session.execute(select(W)
-            .options(selectinload(W.current_files)).where(tuple_(W.work_kind, W.id).in_(keys)))).scalars().all()}
     series = {}
     counts = {}
+    representatives = {}
     if series_keys:
-        series = {(s.type, s.id): s for s in (await session.execute(select(S)
-            .where(tuple_(S.type, S.id).in_(series_keys)))).scalars().all()}
-        counts = {(t, i): n for t, i, n in (await session.execute(
+        # Pick an accessible archived chapter in chapter order, independent
+        # of the search match and numeric/lexical Pixiv IDs. Skip chapters
+        # without an eligible file; no remote calls or full chapter loads.
+        candidate = aliased(W)
+        has_cover = exists(select(1).select_from(F).where(
+            F.work_kind == candidate.work_kind, F.work_id == candidate.id,
+            F.file_type.in_(COVER_TYPES)))
+        first = (select(candidate.id).where(candidate.series_type == S.type,
+            candidate.series_id == S.id, candidate.status.in_(READABLE), has_cover)
+            .order_by(candidate.series_order.is_(None), candidate.series_order, candidate.id)
+            .limit(1).correlate(S).scalar_subquery())
+        series_rows = (await measured("series_metadata", select(S, first.label("first_id"))
+            .options(load_only(S.type, S.id, S.title, S.author_id, S.author_name,
+                S.published_total, S.is_completed, raiseload=True))
+            .where(tuple_(S.type, S.id).in_(series_keys)))).all()
+        for item, first_id in series_rows:
+            k = (item.type, item.id)
+            series[k] = item
+            if first_id is not None:
+                representatives[k] = ("novel" if item.type == "novel" else "illust", first_id)
+        counts = {(t, i): n for t, i, n in (await measured("series_counts",
             select(W.series_type, W.series_id, func.count()).where(tuple_(W.series_type, W.series_id).in_(series_keys))
             .group_by(W.series_type, W.series_id))).all()}
+
+    keys = list(set(keys + list(representatives.values())))
+    works = {}
+    covers = {}
+    if keys:
+        # Strict projection: neither novel body, caption, raw JSON nor
+        # relationship collections are loaded. One indexed LIMIT 1 per work.
+        f = aliased(F)
+        first_file = (select(f.id).where(f.work_kind == W.work_kind, f.work_id == W.id,
+            f.file_type.in_(COVER_TYPES), W.status.in_(READABLE))
+            .order_by(f.page_index, f.file_type).limit(1).correlate(W).scalar_subquery())
+        data = (await measured("work_metadata_and_covers", select(W, F)
+            .outerjoin(F, F.id == first_file)
+            .options(load_only(W.work_kind, W.id, W.work_type, W.status, W.title,
+                W.author_id, W.author_name, W.page_count, W.current_version_no, raiseload=True),
+                raiseload(W.current_files),
+                load_only(F.id, F.page_index, F.file_type, F.local_path, F.size_bytes, F.sha256, raiseload=True))
+            .where(tuple_(W.work_kind, W.id).in_(keys)))).all()
+        for work, file in data:
+            k = (work.work_kind, work.id)
+            works[k] = work
+            if file is not None:
+                covers[k] = file
+
     service = LibraryService(session)
     items = []
     for r in rows:
-        w = works.get((r["representative_kind"], r["representative"]))
-        if not w:
+        key = (r["namespace"], r["identifier"])
+        is_series = r["entity"] == "series"
+        s = series.get(key) if is_series else None
+        work_key = representatives.get(key) if is_series else key
+        w = works.get(work_key)
+        if (is_series and not s) or (not is_series and not w):
             continue
-        accessible = cache_read_allowed(w.status.value)
+        accessible = bool(w and cache_read_allowed(w.status.value))
         cover = None
-        if accessible:
-            for f in sorted(w.current_files, key=lambda f: (f.page_index, f.file_type)):
-                if f.file_type in ("image", "cover", "novel_cover", "thumbnail"):
-                    cover = service._file(w, f, w.current_version_no, accessible=True, include_path=False).model_dump()
-                    if cover["download_url"]:
-                        break
-                    cover = None
-        s = series.get((r["namespace"], r["identifier"])) if r["entity"] == "series" else None
-        if r["entity"] == "series" and not s:
-            continue
+        f = covers.get(work_key)
+        if accessible and f is not None:
+            candidate = service._file(w, f, w.current_version_no, accessible=True, include_path=False).model_dump()
+            if candidate["download_url"]:
+                cover = candidate
         items.append(dict(entity=r["entity"], id=r["identifier"], namespace=r["namespace"],
             type=s.type if s else w.work_type.value, title=s.title if s else w.title,
             author_id=s.author_id if s else w.author_id, author_name=s.author_name if s else w.author_name,

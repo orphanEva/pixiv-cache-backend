@@ -31,6 +31,8 @@ from app.services.cache_service import utc_naive
 from app.schemas.library import (
     AuthorList,
     AuthorSummary,
+    CompactAuthorList,
+    CompactAuthorSummary,
     LibraryFile,
     LibraryHistory,
     LibrarySourceRef,
@@ -407,7 +409,17 @@ class LibraryService:
         q: str | None = None,
         sort: str = "works",
         order: str = "desc",
-    ) -> AuthorList:
+        compact: bool = False,
+    ) -> AuthorList | CompactAuthorList:
+        async def measured(phase, statement):
+            started = time.monotonic()
+            try:
+                return await self.session.execute(statement)
+            finally:
+                logging.getLogger(__name__).info("library_authors_sql", extra={
+                    "phase": phase, "duration_ms": round((time.monotonic() - started) * 1000, 2),
+                })
+
         conditions = [PixivWork.author_id != "0"]
         if q:
             conditions.append(
@@ -417,7 +429,7 @@ class LibraryService:
                 )
             )
         total = (
-            await self.session.execute(
+            await measured("author_count",
                 select(func.count(func.distinct(PixivWork.author_id))).where(
                     *conditions
                 )
@@ -432,6 +444,34 @@ class LibraryService:
             )
         )
         latest_cached = func.max(PixivWork.cached_at)
+        if compact:
+            # Default sorting only needs the existing author_id index. Fetch
+            # names for this page after grouping, without four type aggregates.
+            count = func.count()
+            sort_expr = {
+                "works": count,
+                "name": func.max(PixivWork.author_name),
+                "latest_remote_at": latest_remote,
+                "latest_cached_at": latest_cached,
+            }.get(sort, count)
+            grouped = (select(PixivWork.author_id, count.label("works"))
+                       .where(*conditions).group_by(PixivWork.author_id)
+                       .order_by(sort_expr.asc() if order == "asc" else sort_expr.desc(),
+                                 PixivWork.author_id.asc())
+                       .offset((page - 1) * page_size).limit(page_size))
+            rows = (await measured("author_grouped", grouped)).all()
+            names = {}
+            if rows:
+                names = dict((await measured("author_details",
+                    select(PixivWork.author_id, func.max(PixivWork.author_name))
+                    .where(*conditions, PixivWork.author_id.in_([r.author_id for r in rows]))
+                    .group_by(PixivWork.author_id))).all())
+            return CompactAuthorList(
+                items=[CompactAuthorSummary(author_id=int(r.author_id),
+                       author_name=names.get(r.author_id) or "", works=int(r.works)) for r in rows],
+                pagination=self._pagination(page, page_size, total),
+            )
+
         stmt = (
             select(
                 PixivWork.author_id,
@@ -458,7 +498,7 @@ class LibraryService:
             order_col.asc() if order == "asc" else order_col.desc(),
             PixivWork.author_id.asc(),
         ).offset((page - 1) * page_size).limit(page_size)
-        rows = (await self.session.execute(stmt)).all()
+        rows = (await measured("author_grouped_legacy", stmt)).all()
         return AuthorList(
             items=[
                 AuthorSummary(

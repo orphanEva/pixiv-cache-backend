@@ -49,3 +49,54 @@ def test_browse_namespace_uses_string_not_series_enum():
     column = group_query().subquery().c.namespace
     assert isinstance(column.type, String)
     assert not isinstance(column.type, Enum)
+
+
+@pytest.mark.asyncio
+async def test_preview_queries_only_first_file_and_chapter_order(archive, caplog):
+    from sqlalchemy import event
+    from app.models.work import CurrentFile, WorkStatus
+    async with archive.sessions() as session:
+        cache = CacheService(session, archive.client, archive.redis)
+        await cache.get_illust(700)
+        await cache.get_illust(701)
+        await cache.get_illust(702)
+        await cache.get_novel(700)
+        first = await session.get(PixivWork, ("illust", "701"))
+        first.series_order = 1
+        later = await session.get(PixivWork, ("illust", "700"))
+        later.series_order = 2
+        blocked = await session.get(PixivWork, ("illust", "702"))
+        blocked.series_order = 0
+        blocked.status = WorkStatus.RESTRICTED
+        for i in range(1, 30):
+            session.add(CurrentFile(work_kind="illust", work_id="701", page_index=i,
+                file_type="image", local_path=str(archive.root / "manga/701/versions/1" / f"{i}.jpg"),
+                size_bytes=1))
+        await session.commit()
+
+    statements = []
+    async with archive.sessions() as session:
+        engine = session.bind.sync_engine
+        def record(conn, cursor, statement, params, context, executemany):
+            statements.append(statement.lower())
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            caplog.set_level("INFO")
+            kw = dict(page=1,page_size=30,kind=None,q=None,author_id=None,tag=None,
+                      grouping="all",search_text=False,session=session)
+            result = await browse(**kw)
+            manga = next(x for x in result["items"] if x["namespace"] == "manga")
+            assert manga["cover"]["page_index"] == 0
+            assert "/701/" in manga["cover"]["download_url"]
+            assert manga["archived_works"] == 3
+            assert result["pagination"]["total"] == 2
+            assert all("novel_content" not in sql and "raw_meta" not in sql and "caption" not in sql
+                       for sql in statements)
+            grouped = [sql for sql in statements if "group by entity" in sql]
+            assert len(grouped) == 1 and "join series" not in grouped[0]
+            assert any("limit" in sql and "work_files" in sql and "order by" in sql for sql in statements)
+            assert any(r.message == "library_browse_sql" for r in caplog.records)
+            empty_page = await browse(**{**kw, "page": 999})
+            assert empty_page["items"] == [] and empty_page["pagination"]["total"] == 2
+        finally:
+            event.remove(engine, "before_cursor_execute", record)

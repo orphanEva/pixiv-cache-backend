@@ -997,14 +997,33 @@ async def test_browse_mixed_namespace_mysql():
                     title="standalone", author_id=aid, author_name="regression",
                     status=WorkStatus.ACTIVE, version_token="a"*64))
             session.add(PixivWork(work_kind="illust", id="987652904", work_type=WorkType.MANGA,
-                series_type="manga", series_id=sid, title="manga chapter",
+                series_type="manga", series_id=sid, title="manga chapter", series_order=2,
                 author_id=aid, author_name="regression", status=WorkStatus.ACTIVE, version_token="b"*64))
+            first_id = "987652905"
+            session.add(PixivWork(work_kind="illust", id=first_id, work_type=WorkType.MANGA,
+                series_type="manga", series_id=sid, title="first chapter", series_order=1,
+                author_id=aid, author_name="regression", status=WorkStatus.ACTIVE, version_token="c"*64))
+            await session.flush()
+            for work_id in ("987652904", first_id):
+                for i in range(2):
+                    session.add(CurrentFile(work_kind="illust", work_id=work_id, page_index=i,
+                        file_type="image", local_path=str(get_settings().storage_root.resolve() /
+                            "manga" / work_id / "versions" / "1" / f"{i}.jpg"), size_bytes=1))
             await session.commit()
             result = await browse(page=1, page_size=20, kind=None, q=None,
                 author_id=aid, tag=None, grouping="all", search_text=False, session=session)
             assert {(item["entity"], item["namespace"]) for item in result["items"]} == {
                 ("work", "illust"), ("work", "novel"), ("series", "manga")}
             assert result["pagination"]["total"] == 3
+            manga = next(item for item in result["items"] if item["entity"] == "series")
+            assert manga["archived_works"] == 2
+            assert manga["cover"]["page_index"] == 0
+            assert f"/{first_id}/" in manga["cover"]["download_url"]
+            from app.services.library_service import LibraryService
+            authors = await LibraryService(session).list_authors(
+                page=1, page_size=1, q=aid, compact=True)
+            assert authors.pagination.total == 1
+            assert authors.items[0].works == 4
         finally:
             await session.rollback()
             await session.execute(delete(PixivWork).where(PixivWork.author_id == aid))

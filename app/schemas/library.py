@@ -121,6 +121,17 @@ class AuthorList(BaseModel):
     pagination: PaginationMeta
 
 
+class CompactAuthorSummary(BaseModel):
+    author_id: int
+    author_name: str
+    works: int
+
+
+class CompactAuthorList(BaseModel):
+    items: list[CompactAuthorSummary]
+    pagination: PaginationMeta
+
+
 class TagSummary(BaseModel):
     id: int
     name: str

@@ -203,3 +203,44 @@ async def test_history_download_url_keeps_original_illustration_subtype(archive,
     async with library_http(archive, monkeypatch) as client:
         response = await client.get(url)
         assert response.status_code == 200 and response.content == b"illust-1"
+
+
+@pytest.mark.asyncio
+async def test_compact_author_http_preserves_legacy_and_exact_pagination(archive, monkeypatch, caplog):
+    from sqlalchemy import event
+    await seed_same_number(archive)
+    async with archive.sessions() as session:
+        cache = CacheService(session, archive.client, archive.redis)
+        await cache.get_novel(701)
+        await cache.get_novel(702)
+        for kind, work_id, author_id, name in (
+            ("novel", "700", "12", "Beta"), ("illust", "700", "12", "Beta"),
+            ("novel", "701", "9", "Alpha"), ("novel", "702", "0", "Unknown"),
+        ):
+            w = await session.get(PixivWork, (kind, work_id))
+            w.author_id, w.author_name = author_id, name
+        await session.commit()
+        engine = session.bind.sync_engine
+    statements = []
+    def record(conn, cursor, statement, params, context, executemany):
+        statements.append(statement.lower())
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        caplog.set_level("INFO")
+        async with library_http(archive, monkeypatch) as client:
+            r = await client.get("/api/library/authors", params={"compact": "true", "page_size": 1})
+            assert r.status_code == 200, r.text
+            result = r.json()
+            assert result["items"] == [{"author_id": 12, "author_name": "Beta", "works": 2}]
+            assert result["pagination"]["total"] == 2
+            assert result["pagination"]["pages"] == 2
+            assert not any("sum(" in sql or "raw_meta" in sql or "novel_content" in sql for sql in statements)
+            assert any(r.message == "library_authors_sql" and r.phase == "author_grouped" for r in caplog.records)
+            r = await client.get("/api/library/authors", params={"compact": "true", "q": "Alpha"})
+            assert r.json()["items"] == [{"author_id": 9, "author_name": "Alpha", "works": 1}]
+            r = await client.get("/api/library/authors", params={"compact": "true", "page": 2, "page_size": 1})
+            assert r.json()["items"][0]["author_id"] == 9
+            legacy = (await client.get("/api/library/authors")).json()["items"][0]
+            assert legacy["works"] == 2 and legacy["novels"] == 1 and legacy["mangas"] == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
