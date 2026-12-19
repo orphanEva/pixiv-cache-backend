@@ -13,7 +13,7 @@ from app.schemas.library import (
     AuthorList,
     AuthorSummary,
     LibraryHistory,
-    LibraryStats,
+    LibraryStatsSnapshot,
     LibraryVersion,
     LibraryWorkDetail,
     LibraryWorkList,
@@ -23,6 +23,7 @@ from app.schemas.library import (
 )
 from app.services.archive_jobs import ArchiveJobQueue
 from app.services.library_service import LibraryService
+from app.services.library_stats_cache import library_stats_cache
 
 router = APIRouter(prefix="/api/library", tags=["library"])
 
@@ -273,6 +274,17 @@ async def get_series(
     return result
 
 
-@router.get("/stats", response_model=LibraryStats)
-async def library_stats(session: AsyncSession = Depends(get_session)):
-    return await service(session).stats()
+@router.get("/stats", response_model=LibraryStatsSnapshot)
+async def library_stats():
+    snapshot = await library_stats_cache.read()
+    if snapshot is None:
+        library_stats_cache.request_refresh()
+        raise HTTPException(503, "Library statistics are not ready; retry shortly",
+                            headers={"Retry-After": "30"})
+    return snapshot
+
+
+@router.post("/stats/refresh", status_code=202)
+async def refresh_library_stats():
+    library_stats_cache.request_refresh()
+    return {"accepted": True}

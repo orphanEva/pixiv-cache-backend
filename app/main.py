@@ -26,6 +26,7 @@ from app.core.security import authorized
 from app.db.session import engine
 from app.core.redis_client import close_redis
 from app.core.schema_version import ensure_schema_version
+from app.services.library_stats_cache import library_stats_cache
 
 settings = get_settings()
 settings.storage_root.mkdir(parents=True, exist_ok=True)
@@ -39,10 +40,14 @@ async def lifespan(app: FastAPI):
         version = await ensure_schema_version(engine)
         logger.info("schema_version_verified", extra={"schema_version": version})
     logger.info("application_started")
-    yield
-    await close_redis()
-    await engine.dispose()
-    logger.info("application_stopped")
+    library_stats_cache.start()
+    try:
+        yield
+    finally:
+        await library_stats_cache.stop()
+        await close_redis()
+        await engine.dispose()
+        logger.info("application_stopped")
 
 
 app = FastAPI(title=settings.app_name, version="1.11.0", lifespan=lifespan)

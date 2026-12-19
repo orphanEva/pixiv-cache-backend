@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, codex/mcp-server, codex/pixiv-reliability-integration]
+    branches: [main, codex/mcp-server, codex/pixiv-reliability-integration, codex/library-stats-snapshot]
   pull_request:
 
 jobs:

@@ -28,6 +28,12 @@ def raise_http(exc: PixivRemoteError) -> None:
     raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
+@router.get("/auth/check")
+async def auth_check():
+    """The global API-key middleware authenticates this route; no I/O."""
+    return {"authenticated": True}
+
+
 @router.get("/illust/{pixiv_id}", response_model=WorkResponse)
 async def get_illust(
     pixiv_id: int,

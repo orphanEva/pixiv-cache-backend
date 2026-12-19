@@ -164,3 +164,9 @@ class LibraryStats(BaseModel):
     archive_storage_bytes: int
     sync_sources: int
     source_links: int
+
+
+class LibraryStatsSnapshot(LibraryStats):
+    """Additive metadata; all existing statistics fields retain their meaning."""
+    updated_at: datetime
+    stale: bool = False

@@ -188,3 +188,11 @@ All collection endpoints return:
 
 The maximum page size is intentionally bounded so API clients cannot
 accidentally request the entire archive in one response.
+
+### Non-blocking statistics and authentication
+
+- `GET /api/auth/check` verifies the same API key middleware as other protected routes without MySQL, Redis or Pixiv I/O.
+- `GET /api/library/stats` returns the latest complete Redis snapshot (all existing statistics fields plus UTC `updated_at` and `stale`). HTTP 503 with Retry-After means no snapshot is available yet; clients should retry later and should not treat this as authentication failure.
+- `POST /api/library/stats/refresh` returns HTTP 202; it requests background calculation, not an immediate result. During an existing refresh requests are coalesced; on failure a 60-second shared backoff applies.
+- Configure `LIBRARY_STATS_REFRESH_SECONDS=300` (30–86400) and `LIBRARY_STATS_TIMEOUT_SECONDS=180` (10–900). The API process checks freshness at most every 30 seconds; the background session is independent of HTTP and archive transactions. Redis lease and atomic token-checked publication prevent conflicting writers. Failed refreshes retain the last successful snapshot; if Redis cannot respond, the process can serve its last successfully read snapshot as stale.
+- No schema migration or extra index is required. The cache is not an authoritative count and does not participate in archive writes. MCP's existing GET statistics tool retains the same route and count fields; during first initialization it can receive HTTP 503.

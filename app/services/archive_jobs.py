@@ -416,12 +416,18 @@ return {ARGV[1], 0}
         job_ids = await self.redis.zrevrange(index, start, start + page_size - 1)
         items = []
         stale = []
-        for job_id in job_ids:
-            job = await self.get(job_id)
-            if job is None:
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for job_id in job_ids:
+                pipe.hgetall(self.status_key(job_id))
+                pipe.smembers(self.source_key(job_id))
+            raw = await pipe.execute()
+        for job_id, job, sources in zip(job_ids, raw[::2], raw[1::2]):
+            if not job:
                 stale.append(job_id)
                 continue
-            items.append(job)
+            value = self._decode(job)
+            value["source_ids"] = sorted(int(item) for item in sources)
+            items.append(value)
         if stale:
             async with self.redis.pipeline(transaction=True) as pipe:
                 for job_id in stale:

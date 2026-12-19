@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 import hashlib
 import math
 from pathlib import Path
@@ -678,67 +680,62 @@ class LibraryService:
         )
 
     async def stats(self) -> LibraryStats:
-        total = (
-            await self.session.execute(select(func.count()).select_from(PixivWork))
-        ).scalar_one()
-        type_rows = (
-            await self.session.execute(
-                select(PixivWork.work_type, func.count())
-                .group_by(PixivWork.work_type)
-            )
-        ).all()
-        status_rows = (
-            await self.session.execute(
-                select(PixivWork.status, func.count())
-                .group_by(PixivWork.status)
-            )
-        ).all()
+        async def measured(name, statement):
+            started = time.monotonic()
+            try:
+                return await self.session.execute(statement)
+            finally:
+                logging.getLogger(__name__).info("library_stats_sql", extra={
+                    "phase": name, "duration_ms": round((time.monotonic() - started) * 1000, 2),
+                })
+
+        grouped = (await measured("works_grouped", select(
+            PixivWork.work_type, PixivWork.status, func.count()
+        ).group_by(PixivWork.work_type, PixivWork.status))).all()
+        type_counts = {value.value: 0 for value in WorkType}
+        status_counts = {value.value: 0 for value in WorkStatus}
+        total = 0
+        for work_type, status, count in grouped:
+            total += int(count)
+            type_counts[work_type.value] += int(count)
+            status_counts[status.value] += int(count)
         authors = (
-            await self.session.execute(
-                select(func.count(func.distinct(PixivWork.author_id))).where(
+            await measured("authors", select(func.count(func.distinct(PixivWork.author_id))).where(
                     PixivWork.author_id != "0"
                 )
             )
         ).scalar_one()
         tags = (
-            await self.session.execute(select(func.count()).select_from(Tag))
+            await measured("tags", select(func.count()).select_from(Tag))
         ).scalar_one()
         series = (
-            await self.session.execute(select(func.count()).select_from(Series))
+            await measured("series", select(func.count()).select_from(Series))
         ).scalar_one()
         versions = (
-            await self.session.execute(select(func.count()).select_from(PixivVersion))
+            await measured("versions", select(func.count()).select_from(PixivVersion))
         ).scalar_one()
         current_files, current_bytes = (
-            await self.session.execute(
-                select(
+            await measured("current_files", select(
                     func.count(CurrentFile.id),
                     func.coalesce(func.sum(CurrentFile.size_bytes), 0),
                 )
             )
         ).one()
         archived_files, archive_bytes = (
-            await self.session.execute(
-                select(
+            await measured("archived_files", select(
                     func.count(PixivAsset.id),
                     func.coalesce(func.sum(PixivAsset.size_bytes), 0),
                 )
             )
         ).one()
         sync_sources = (
-            await self.session.execute(
-                select(func.count()).select_from(SyncSource)
+            await measured("sync_sources", select(func.count()).select_from(SyncSource)
             )
         ).scalar_one()
         source_links = (
-            await self.session.execute(
-                select(func.count()).select_from(WorkSource)
+            await measured("source_links", select(func.count()).select_from(WorkSource)
             )
         ).scalar_one()
-        type_counts = {value.value: 0 for value in WorkType}
-        type_counts.update({row[0].value: int(row[1]) for row in type_rows})
-        status_counts = {value.value: 0 for value in WorkStatus}
-        status_counts.update({row[0].value: int(row[1]) for row in status_rows})
         return LibraryStats(
             works_total=int(total),
             works_by_type=type_counts,
