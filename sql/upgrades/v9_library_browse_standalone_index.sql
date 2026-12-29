@@ -2,9 +2,8 @@
 -- Back up first; apply with API/workers stopped and adequate free disk.
 -- Safe to repeat, including when the identical index was tested INVISIBLE.
 -- The application never executes DDL; schema_version remains 9.
--- Covers the standalone-works branch of /api/library/browse:
--- WHERE series_id IS NULL GROUP BY work_kind, id with MAX(created_at)
--- becomes a covering index-only streaming aggregate (no temp table).
+-- Covers standalone work keys and timestamps for WHERE series_id IS NULL.
+-- Unfiltered recent pages can instead use idx_library_browse for date ranges.
 DELIMITER $$
 CREATE PROCEDURE pixiv_add_browse_standalone_index()
 BEGIN

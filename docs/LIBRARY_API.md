@@ -9,6 +9,22 @@ All requests require:
 X-API-Key: <your API key>
 ```
 
+## Recent archive cards
+
+```http
+GET /api/library/browse?page=1&page_size=30&grouping=all&search_text=false
+```
+
+`grouping=all` ranks standalone works and series together, with no quota per
+kind. Each series occupies one card dated by its most recently archived
+matching member. The date is the work's first local archive time, not its
+publication or last refresh time. Ties use ascending `entity`, `namespace`,
+then string `id`. `pagination.total` counts matching cards, not chapters.
+
+`page_size` defaults to 30 (maximum 60). Use `grouping=standalone` or
+`grouping=series` to restrict the list. Optional filters are `type`,
+`author_id`, `tag` and `q`; `search_text=true` includes novel bodies in `q`.
+
 ## Work list and search
 
 ```http

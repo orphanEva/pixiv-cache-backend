@@ -5,7 +5,7 @@ from math import ceil
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, tuple_, union_all
+from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, true, tuple_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only, raiseload
 
@@ -22,14 +22,7 @@ def pagination(page, page_size, total):
 
 
 def group_query(kind=None, q=None, author_id=None, tag=None, grouping="all", search_text=False):
-    """Browse entities are standalone works plus series, unioned per branch.
-
-    The former single CASE-keyed GROUP BY matched no index and forced a full
-    scan plus temp table and filesort on every request. Column-grouped
-    branches let MySQL serve each side from a covering index (standalone:
-    idx_browse_standalone; series: idx_library_browse) as a streaming
-    MAX(cached_at) aggregate instead.
-    """
+    """One row per standalone work or series with its latest matching member."""
     shared = []
     if kind:
         shared.append(W.work_type == kind)
@@ -46,14 +39,15 @@ def group_query(kind=None, q=None, author_id=None, tag=None, grouping="all", sea
             text_match.append(W.novel_content.contains(q, autoescape=True))
     branches = []
     if grouping in ("all", "standalone"):
+        # (work_kind, id) is the primary key and tag filtering uses EXISTS,
+        # so there is no join fan-out to group away on this branch.
         branches.append(select(literal("work").label("entity"),
             # The two source ENUM domains differ (novel/manga vs novel/illust);
             # plain strings avoid enum result processing rejecting a valid
             # standalone illustration on MySQL.
             cast(W.work_kind, String(16)).label("namespace"),
-            W.id.label("identifier"), func.max(W.cached_at).label("recent"))
-            .select_from(W).where(W.series_id.is_(None), *shared, *text_match)
-            .group_by(W.work_kind, W.id))
+            W.id.label("identifier"), W.cached_at.label("recent"))
+            .select_from(W).where(W.series_id.is_(None), *shared, *text_match))
     if grouping in ("all", "series"):
         branch = (select(literal("series").label("entity"),
             cast(W.series_type, String(16)).label("namespace"),
@@ -67,6 +61,41 @@ def group_query(kind=None, q=None, author_id=None, tag=None, grouping="all", sea
                 .where(or_(*text_match, S.title.contains(q, autoescape=True)))
         branches.append(branch)
     return branches[0] if len(branches) == 1 else union_all(*branches)
+
+
+def _recent_first(statement):
+    c = statement.selected_columns
+    return statement.order_by(c.recent.desc(), c.entity, c.namespace, c.identifier)
+
+
+def _recent_page(page, page_size, *, include_series):
+    """Unfiltered pages with standalone works: bound the merge, not the counts."""
+    end = page * page_size
+    # chk_work_series_pair makes both predicates equivalent to series_id IS NULL.
+    # The pair lets idx_library_browse supply the newest timestamps in reverse.
+    works = group_query(grouping="standalone").where(W.series_type.is_(None))
+    newest = (works.with_only_columns(W.cached_at.label("recent"))
+              .order_by(W.cached_at.desc()).limit(end).subquery())
+    # Include every tie at the boundary before applying the string tie-breaks.
+    # MIN also works when the standalone branch has fewer than `end` rows.
+    cutoff = select(func.min(newest.c.recent)).scalar_subquery()
+    ordered = _recent_first(works.where(W.cached_at >= cutoff))
+    total = func.count(W.cached_at)  # NOT NULL; covered by the same index.
+    if include_series:
+        series = group_query(grouping="series").cte("series_groups")
+        total = total + select(func.count()).select_from(series).scalar_subquery()
+        # Anything beyond rank `end` in either branch already has `end` cards
+        # ahead of it globally. Neither branch gets a quota on the final page.
+        top_works = ordered.limit(end).subquery()
+        top_series = _recent_first(select(series)).limit(end).subquery()
+        candidates = union_all(select(top_works), select(top_series)).subquery()
+        ordered = _recent_first(select(candidates))
+
+    # One statement keeps the exact count and page on the same snapshot. The
+    # count row survives even when the requested page is beyond the last card.
+    totals = works.with_only_columns(total.label("total")).subquery()
+    cards = ordered.offset(end - page_size).limit(page_size).subquery()
+    return _recent_first(select(cards, totals.c.total).select_from(totals).outerjoin(cards, true()))
 
 
 COVER_TYPES = ("image", "cover", "novel_cover", "thumbnail")
@@ -91,15 +120,21 @@ async def browse(page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le
                 "phase": phase, "duration_ms": round((time.monotonic() - started) * 1000, 2),
             })
 
-    groups = group_query(kind, q, author_id, tag, grouping, search_text).subquery()
-    # One grouped scan for both exact total and page. Only an empty deep page
-    # needs a separate count, since no row is available to carry the total.
-    rows = (await measured("page_groups", select(groups, func.count().over().label("total"))
-        .order_by(groups.c.recent.desc(), groups.c.entity, groups.c.namespace, groups.c.identifier)
-        .offset((page-1)*page_size).limit(page_size))).mappings().all()
-    total = rows[0]["total"] if rows else (
-        (await measured("total_count", select(func.count()).select_from(groups))).scalar_one()
-        if page > 1 else 0)
+    if grouping != "series" and not (kind or q or author_id or tag):
+        statement = _recent_page(page, page_size, include_series=grouping == "all")
+        rows = (await measured("page_groups", statement)).mappings().all()
+        total = rows[0]["total"]
+        if rows[0]["entity"] is None:  # Count-only row from the left join.
+            rows = []
+    else:
+        # Don't run expensive text/tag filters twice for the page and count.
+        groups = group_query(kind, q, author_id, tag, grouping, search_text).subquery()
+        statement = _recent_first(select(groups, func.count().over().label("total")))
+        rows = (await measured("page_groups", statement.offset((page-1)*page_size)
+            .limit(page_size))).mappings().all()
+        total = rows[0]["total"] if rows else (
+            (await measured("total_count", select(func.count()).select_from(groups))).scalar_one()
+            if page > 1 else 0)
     keys = [(r["namespace"], r["identifier"]) for r in rows if r["entity"] == "work"]
     series_keys = [(r["namespace"], r["identifier"]) for r in rows if r["entity"] == "series"]
     series = {}

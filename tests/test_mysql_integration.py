@@ -983,7 +983,7 @@ async def test_parallel_archives_share_new_tag_and_series_without_duplicate_rows
 @pytest.mark.asyncio(loop_scope="module")
 async def test_browse_mixed_namespace_mysql():
     """MySQL ENUM result processor must accept standalone illustrations."""
-    from app.api.browse import browse
+    from app.api.browse import browse, group_query
     aid = "987652901"
     wid = "987652902"
     sid = "987652903"
@@ -1019,6 +1019,18 @@ async def test_browse_mixed_namespace_mysql():
             assert manga["archived_works"] == 2
             assert manga["cover"]["page_index"] == 0
             assert f"/{first_id}/" in manga["cover"]["download_url"]
+            # Compare the unfiltered fast path with a full merge on the same
+            # snapshot; other integration tests may have left additional cards.
+            groups = group_query().subquery()
+            expected = (await session.execute(select(groups).order_by(
+                groups.c.recent.desc(), groups.c.entity, groups.c.namespace, groups.c.identifier
+            ))).all()
+            for page in (1, 2):
+                result = await browse(page=page, page_size=2, kind=None, q=None,
+                    author_id=None, tag=None, grouping="all", search_text=False, session=session)
+                assert result["pagination"]["total"] == len(expected)
+                assert [(x["entity"], x["namespace"], x["id"], x["recent"]) for x in result["items"]] == (
+                    expected[(page - 1) * 2:page * 2])
             from app.services.library_service import LibraryService
             authors = await LibraryService(session).list_authors(
                 page=1, page_size=1, q=aid, compact=True)
