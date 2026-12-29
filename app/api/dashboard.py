@@ -361,6 +361,7 @@ async def resource_status_list(
     kind: Literal["author", "novel", "illust", "novel_series", "manga_series"] | None = None,
     state: Literal["suspected_missing", "long_unavailable", "restricted", "recovered"] | None = None,
     q: str | None = Query(None, max_length=128),
+    scope: str | None = Query(None, max_length=64),
     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
     session: AsyncSession = Depends(get_session),
 ):
@@ -376,6 +377,8 @@ async def resource_status_list(
         stmt = stmt.where(R.resource_type == kind)
     if state:
         stmt = stmt.where(R.status == state)
+    if scope:
+        stmt = stmt.where(R.scope == scope)
     if q:
         stmt = stmt.where(or_(R.resource_id == q, R.author_id == q,
             R.title.contains(q, autoescape=True), R.author_name.contains(q, autoescape=True)))
@@ -387,7 +390,8 @@ async def resource_status_list(
         "first_failed_at", "last_failed_at", "last_checked_at", "last_seen_at", "next_check_at",
         "last_queued_at", "last_error_type", "title", "author_id", "author_name",
         "source_ids", "series_refs", "archived")
-    return {"enabled": True, "counts": counts, "items": [
+    scopes = (await session.execute(select(R.scope).distinct().order_by(R.scope))).scalars().all()
+    return {"enabled": True, "counts": counts, "scopes": scopes, "items": [
         {**{field: getattr(row, field) for field in fields},
          "can_recheck": bool(uid and uid.isdigit() and row.scope == "primary:" + uid
                              and row.status != "recovered")} for row in rows],
@@ -399,6 +403,41 @@ class ResourceRecheckRequest(BaseModel):
     resource_type: Literal["author", "novel", "illust", "novel_series", "manga_series"]
     resource_id: str = Field(pattern=r"^[1-9][0-9]{0,31}$")
     scope: str = Field(max_length=64)
+
+
+class BulkResourceRecheckRequest(BaseModel):
+    kind: Literal["author", "novel", "illust", "novel_series", "manga_series"] | None = None
+    state: Literal["suspected_missing", "long_unavailable", "restricted"] | None = None
+    scope: str | None = Field(None, max_length=64)
+    q: str | None = Field(None, max_length=128)
+    keys: list[ResourceRecheckRequest] | None = Field(None, max_length=1000)
+    account_user_id: str | None = Field(None, pattern=r"^[1-9][0-9]{0,31}$")
+    priority: Literal["normal", "manual"] = "normal"
+    cursor: tuple[Literal["author", "novel", "illust", "novel_series", "manga_series"], str] | None = None
+    limit: int = Field(200, ge=1, le=500)
+    dry_run: bool = False
+
+
+@router.get("/api/dashboard/resources/recheck/accounts")
+async def resource_recheck_accounts():
+    from app.services.resource_requeue import configured_accounts
+    try:
+        return {"accounts": configured_accounts()}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/api/dashboard/resources/recheck/bulk", status_code=202)
+async def resource_recheck_bulk(body: BulkResourceRecheckRequest, session: AsyncSession = Depends(get_session)):
+    from app.services.resource_requeue import resolve_account, requeue_page
+    try:
+        account = resolve_account(body.account_user_id)
+        return await requeue_page(session, get_redis(), account=account, priority=body.priority,
+            dry_run=body.dry_run, kind=body.kind, state=body.state, scope=body.scope, q=body.q,
+            keys=[(k.resource_type, k.resource_id, k.scope) for k in body.keys] if body.keys is not None else None,
+            cursor=body.cursor, limit=body.limit)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/api/dashboard/resources/recheck", status_code=202)

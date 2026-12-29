@@ -201,7 +201,11 @@ class ArchiveWorker:
             if not account_index:
                 raise
             # Only a local routing decision; never redirect a remote 401/403/429.
-            await self.queue.schedule_retry(stream_id,job_id,exc,delay_seconds=1,primary_only=True)
+            if job.get("explicit_recheck_account") == "1":
+                await self.queue.mark_dead(job_id, exc, reason="account_ineligible")
+                acknowledge = True
+            else:
+                await self.queue.schedule_retry(stream_id,job_id,exc,delay_seconds=1,primary_only=True)
             logger.info('archive_job_primary_required',extra={'job_id':job_id,'execution_account':account_label})
             outcome = "route_deferred"
         except (PixivAuthenticationUnavailableError, PixivAuthError) as exc:

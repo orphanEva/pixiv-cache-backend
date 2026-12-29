@@ -225,6 +225,8 @@ return #expired
         display_metadata: dict[str, str] | None = None,
         priority: str = "normal",
         primary_user_id: str | None = None,
+        recheck: bool = False,
+        recheck_account: tuple[int, str] | None = None,
     ) -> dict[str, Any]:
         """创建归档任务；同一作品已有活动任务时合并来源并返回原任务。"""
         if priority not in {"manual", "normal"}:
@@ -259,6 +261,19 @@ return #expired
             if not str(primary_user_id).isdigit() or int(primary_user_id) <= 0:
                 raise ValueError("Invalid pinned primary account")
             mapping.update(primary_only="1", required_account="0", required_user_id=str(primary_user_id))
+        if recheck:
+            if bookmark_if_missing or not force_refresh or primary_user_id is not None:
+                raise ValueError("Resource recheck must refresh without bookmarking")
+            mapping["resource_recheck"] = "1"
+            if recheck_account is not None:
+                lane, uid = recheck_account
+                if lane < 0 or not uid.isdigit() or int(uid) <= 0:
+                    raise ValueError("Invalid recheck account")
+                mapping.update(required_account=str(lane), required_user_id=uid, explicit_recheck_account="1")
+                if lane == 0:
+                    mapping["primary_only"] = "1"
+        elif recheck_account is not None:
+            raise ValueError("Account selection requires resource recheck")
         # Optional display-only metadata; not part of identity, scheduling or rate limits.
         for field, limit in (("title", 255), ("author_name", 128), ("author_id", 32)):
             value = (display_metadata or {}).get(field)
@@ -276,7 +291,27 @@ if existing then
   local upgrading_refresh = ARGV[7] == '1' and redis.call('HGET', key, 'force_refresh') ~= '1'
   local can_merge = status == 'queued' or status == 'retry_wait' or
     (status == 'running' and not upgrading_bookmark and not upgrading_refresh)
-  if fields.required_user_id then
+  if fields.resource_recheck then
+    local pinned_lane = redis.call('HGET', key, 'required_account')
+    local pinned_uid = redis.call('HGET', key, 'required_user_id')
+    local active = status == 'queued' or status == 'retry_wait' or status == 'running' or status == 'finalizing'
+    local match = not fields.explicit_recheck_account or
+      (pinned_lane == fields.required_account and pinned_uid == fields.required_user_id)
+    if fields.explicit_recheck_account and fields.required_account ~= '0' and
+        redis.call('HGET', key, 'primary_only') == '1' then match = false end
+    if active and (not match or not can_merge or redis.call('HGET', key, 'bookmark_if_missing') == '1' or
+        (not fields.explicit_recheck_account and redis.call('HGET', key, 'explicit_recheck_account') == '1' and pinned_lane ~= '0') or
+        (status == 'running' and redis.call('HGET', key, 'resource_recheck') ~= '1')) then
+      return {existing, 2}
+    end
+  elseif redis.call('HGET', key, 'resource_recheck') == '1' and ARGV[8] == '1' then
+    can_merge = false
+  elseif redis.call('HGET', key, 'explicit_recheck_account') == '1' and
+      redis.call('HGET', key, 'required_account') ~= '0' then
+    -- Do not upgrade a strictly auxiliary job with arbitrary/private sources or bookmarks.
+    can_merge = false
+  end
+  if fields.required_user_id and not fields.resource_recheck then
     local pinned_lane = redis.call('HGET', key, 'required_account')
     local pinned_uid = redis.call('HGET', key, 'required_user_id')
     if status == 'running' or (pinned_lane and pinned_lane ~= '' and pinned_lane ~= '0')
@@ -285,7 +320,12 @@ if existing then
     end
   end
   if can_merge then
-    if fields.required_user_id then
+    if fields.resource_recheck then
+      redis.call('HSET', key, 'resource_recheck', '1')
+      if fields.explicit_recheck_account then
+        redis.call('HSET', key, 'explicit_recheck_account', '1')
+      end
+    elseif fields.required_user_id then
       redis.call('HSET', key, 'primary_only', '1', 'required_account', '0',
                  'required_user_id', fields.required_user_id)
     end
@@ -325,7 +365,9 @@ return {ARGV[1], 0}
         value = await self.get(accepted_id)
         if value is None:
             raise RuntimeError("Published archive job status is missing")
-        value["deduplicated"] = bool(deduplicated)
+        value["deduplicated"] = int(deduplicated) == 1
+        if int(deduplicated) == 2:
+            value["route_conflict"] = True
         return value
 
     async def get(self, job_id: str) -> dict[str, Any] | None:
@@ -460,7 +502,11 @@ return {ARGV[1], 0}
             source_ids=previous.get("source_ids") or [],
             display_metadata={field: previous.get("display_" + field, "") for field in ("title", "author_id", "author_name")},
             priority=previous.get("priority") or "normal",
-            primary_user_id=(previous.get("required_user_id") if str(previous.get("required_account")) == "0" else None),
+            primary_user_id=(previous.get("required_user_id") if str(previous.get("required_account")) == "0"
+                             and previous.get("resource_recheck") != "1" else None),
+            recheck=previous.get("resource_recheck") == "1",
+            recheck_account=(int(previous["required_account"]), previous["required_user_id"])
+            if previous.get("explicit_recheck_account") == "1" and previous.get("required_user_id") else None,
         )
 
     async def retry(self, job_id: str) -> dict[str, Any] | None:

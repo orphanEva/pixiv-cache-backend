@@ -171,6 +171,16 @@ class AccountDispatcher:
                 pinned = job.get('required_account')
                 required_account = int(pinned) if pinned not in (None, '') else None
                 pinned_user = job.get('required_user_id')
+                if (job.get('explicit_recheck_account') == '1' and required_account not in (None, 0)
+                        and not shared):
+                    from app.core.errors import PrimaryArchiveRequired
+                    await self.worker.queue.mark_dead(job_id, PrimaryArchiveRequired('Selected auxiliary account is no longer eligible'),
+                                                      reason='account_ineligible')
+                    await self.worker.queue.ack(stream_id)
+                    pending_lease.cancel()
+                    await asyncio.gather(pending_lease, return_exceptions=True)
+                    pending_lease = None
+                    continue
                 if pinned_user and (required_account not in self.clients or
                         getattr(self.clients[required_account], 'expected_user_id', None) != pinned_user):
                     required_account = -1  # never redirect a pinned job to a replacement account
