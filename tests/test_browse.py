@@ -92,8 +92,9 @@ async def test_preview_queries_only_first_file_and_chapter_order(archive, caplog
             assert result["pagination"]["total"] == 2
             assert all("novel_content" not in sql and "raw_meta" not in sql and "caption" not in sql
                        for sql in statements)
-            grouped = [sql for sql in statements if "group by entity" in sql]
+            grouped = [sql for sql in statements if "group by works.work_kind" in sql]
             assert len(grouped) == 1 and "join series" not in grouped[0]
+            assert "group by works.series_type" in grouped[0]
             assert any("limit" in sql and "work_files" in sql and "order by" in sql for sql in statements)
             assert any(r.message == "library_browse_sql" for r in caplog.records)
             empty_page = await browse(**{**kw, "page": 999})

@@ -5,7 +5,7 @@ from math import ceil
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import String, and_, case, cast, exists, func, literal, or_, select, tuple_, union_all
+from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, tuple_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only, raiseload
 
@@ -22,34 +22,51 @@ def pagination(page, page_size, total):
 
 
 def group_query(kind=None, q=None, author_id=None, tag=None, grouping="all", search_text=False):
-    grouped = W.series_id.is_not(None)
-    entity = case((grouped, literal("series")), else_=literal("work"))
-    # The two source columns have different ENUM domains (novel/manga vs
-    # novel/illust). Returning a plain string avoids enum result processing
-    # rejecting a valid standalone illustration on MySQL.
-    namespace = cast(case((grouped, W.series_type), else_=W.work_kind), String(16))
-    identifier = case((grouped, W.series_id), else_=W.id)
-    conditions = []
+    """Browse entities are standalone works plus series, unioned per branch.
+
+    The former single CASE-keyed GROUP BY matched no index and forced a full
+    scan plus temp table and filesort on every request. Column-grouped
+    branches let MySQL serve each side from a covering index (standalone:
+    idx_browse_standalone; series: idx_library_browse) as a streaming
+    MAX(cached_at) aggregate instead.
+    """
+    shared = []
     if kind:
-        conditions.append(W.work_type == kind)
+        shared.append(W.work_type == kind)
     if author_id:
-        conditions.append(W.author_id == author_id)
-    if grouping != "all":
-        conditions.append(grouped if grouping == "series" else W.series_id.is_(None))
-    if q:
-        predicates = [W.title.contains(q, autoescape=True), W.author_name.contains(q, autoescape=True),
-                      S.title.contains(q, autoescape=True), W.caption.contains(q, autoescape=True)]
-        if search_text:
-            predicates.append(W.novel_content.contains(q, autoescape=True))
-        conditions.append(or_(*predicates))
+        shared.append(W.author_id == author_id)
     if tag:
-        conditions.append(exists(select(1).select_from(WT).join(Tag, Tag.id == WT.tag_id)
+        shared.append(exists(select(1).select_from(WT).join(Tag, Tag.id == WT.tag_id)
             .where(WT.work_kind == W.work_kind, WT.work_id == W.id, Tag.name == tag)))
-    stmt = select(entity.label("entity"), namespace.label("namespace"), identifier.label("identifier"),
-                  func.max(W.cached_at).label("recent")).select_from(W)
+    text_match = []
     if q:
-        stmt = stmt.outerjoin(S, and_(S.id == W.series_id, S.type == W.series_type))
-    return stmt.where(*conditions).group_by("entity", "namespace", "identifier")
+        text_match = [W.title.contains(q, autoescape=True), W.author_name.contains(q, autoescape=True),
+                      W.caption.contains(q, autoescape=True)]
+        if search_text:
+            text_match.append(W.novel_content.contains(q, autoescape=True))
+    branches = []
+    if grouping in ("all", "standalone"):
+        branches.append(select(literal("work").label("entity"),
+            # The two source ENUM domains differ (novel/manga vs novel/illust);
+            # plain strings avoid enum result processing rejecting a valid
+            # standalone illustration on MySQL.
+            cast(W.work_kind, String(16)).label("namespace"),
+            W.id.label("identifier"), func.max(W.cached_at).label("recent"))
+            .select_from(W).where(W.series_id.is_(None), *shared, *text_match)
+            .group_by(W.work_kind, W.id))
+    if grouping in ("all", "series"):
+        branch = (select(literal("series").label("entity"),
+            cast(W.series_type, String(16)).label("namespace"),
+            W.series_id.label("identifier"), func.max(W.cached_at).label("recent"))
+            .select_from(W).where(W.series_id.is_not(None), *shared)
+            .group_by(W.series_type, W.series_id))
+        if q:
+            # Only a series member can match the series title; keeping the
+            # join out of the standalone branch preserves its index-only scan.
+            branch = branch.outerjoin(S, and_(S.id == W.series_id, S.type == W.series_type))\
+                .where(or_(*text_match, S.title.contains(q, autoescape=True)))
+        branches.append(branch)
+    return branches[0] if len(branches) == 1 else union_all(*branches)
 
 
 COVER_TYPES = ("image", "cover", "novel_cover", "thumbnail")
