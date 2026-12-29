@@ -163,7 +163,8 @@ class CacheService:
                 return self._to_response(work, "local")
             ledger = ResourceLedger(self.session) if self.settings.resource_status_enabled else None
             scope = scope_for(self.client) if ledger else None
-            if ledger and self.resource_job is not None and self.resource_job.get("priority") != "manual":
+            if (ledger and self.resource_job is not None and self.resource_job.get("priority") != "manual"
+                    and self.resource_job.get("resource_recheck") != "1"):
                 if await ledger.cooldown_until(work_kind, work_id, scope):
                     raise ResourceCooldown("Account-scoped resource check is not due")
             try:
