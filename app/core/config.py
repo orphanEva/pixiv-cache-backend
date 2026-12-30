@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     library_stats_refresh_seconds: int = Field(default=300, ge=30, le=86400)
     library_stats_timeout_seconds: int = Field(default=180, ge=10, le=900)
+    # Server-side per-statement kill budget for stats SELECTs (seconds).
+    # Must stay BELOW library_stats_timeout_seconds, otherwise the Python-side
+    # cancel fires first and server-side queries linger as orphans again.
+    library_stats_sql_timeout_seconds: int = Field(default=240, ge=10, le=3600)
     storage_root: Path = Path("./data/pixiv")
     schema_check_on_startup: bool = True
 

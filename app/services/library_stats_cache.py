@@ -7,6 +7,8 @@ import logging
 import time
 from uuid import uuid4
 
+from sqlalchemy import text
+
 from app.core.config import get_settings
 from app.core.redis_client import get_redis
 from app.db.session import SessionLocal
@@ -102,6 +104,13 @@ class LibraryStatsCache:
                     return
             async with asyncio.timeout(settings.library_stats_timeout_seconds):
                 async with SessionLocal() as session:
+                    # Server-side guard: a runaway stats SELECT self-terminates
+                    # after the configured budget instead of lingering as an
+                    # orphan query once the Python-side timeout cancels it.
+                    await session.execute(text(
+                        "SET SESSION max_execution_time = "
+                        f"{settings.library_stats_sql_timeout_seconds * 1000}"
+                    ))
                     result = await LibraryService(session).stats()
             snapshot = LibraryStatsSnapshot(**result.model_dump(), updated_at=datetime.now(timezone.utc))
             published = await asyncio.wait_for(redis.eval(
