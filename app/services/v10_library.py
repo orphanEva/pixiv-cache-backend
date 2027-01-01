@@ -9,7 +9,8 @@ from pathlib import Path
 import time
 from app.core.security import cache_read_allowed
 from app.repositories.v10_library import LibraryRepository
-from app.models.v10 import Author
+from app.models.v10 import Author, WorkVersionFile
+from sqlalchemy import select, func
 from app.storage.v10_avatar import AvatarStorage
 from app.queues.v10_archive_dispatch import positive_id
 from app.storage.transparent_storage import Asset, TransparentStorage
@@ -139,7 +140,13 @@ class LibraryService:
             # Bound this byte-buffer path. Large media needs streaming adapter;
             # never load huge Ugoira archives into the decode/cache pool.
             if f.file_size>32*1024**2:raise ValueError('Use streaming media path')
-            asset=Asset(Path(v.storage_path),f.file_path,f.file_hash,f.file_size,w.type,f.file_type,f.page_index,w.page_count)
+            path=Path(v.storage_path)
+            historical_type=path.relative_to(self.storage.root).parts[0]
+            image_count=0
+            if f.file_type=='image' and f.page_index>0 and Path(f.file_path).suffix.lower() in ('.png','.jpg','.jpeg'):
+                image_count=await s.scalar(select(func.count()).select_from(WorkVersionFile).where(
+                    WorkVersionFile.version_id==v.id,WorkVersionFile.file_type=='image'))
+            asset=Asset(path,f.file_path,f.file_hash,f.file_size,historical_type,f.file_type,f.page_index,image_count)
             key=(v.id,f.id,f.file_hash,f.file_size)
             mime=mimetypes.guess_type(f.file_path)[0] or 'application/octet-stream'
         data=await self.cache.read(key,lambda:self.storage.read(asset))

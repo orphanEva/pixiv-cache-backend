@@ -298,3 +298,41 @@ def test_auxiliary_pool_parallel_slots():
     assert pool.acquire() is None
     pool.release(slots[1])
     assert pool.acquire() is slots[1]
+
+async def test_reclaim_worker_registration_and_historical_read(system,monkeypatch):
+    from app.models.v10 import Work
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    await s.r.set_compression_paused(False)
+    c=s.r.compression
+    c.allow_reclaim=True
+    c.retry_delay_ms=10
+    root=s.root/'illust/42/versions/1'
+    async with s.sessions() as db:
+        f=(await db.scalars(select(WorkVersionFile).where(WorkVersionFile.page_index==1))).one()
+        fid=f.id;orig_hash=f.file_hash;orig_size=f.file_size
+    # Simulate a lost queue lease immediately before deletion. Candidate stays
+    # committed, original remains, and a later claimant safely reclaims.
+    async def no_renew(claim):return False
+    with monkeypatch.context() as m:
+        m.setattr(s.cq,'renew',no_renew)
+        assert await s.r.compression_tick()=='deferred'
+    assert (root/'1.jpg').exists()
+    assert (root/'1.jpg.jxl').exists()
+    await asyncio.sleep(.03)
+    assert await s.r.compression_tick()=='reclaimed'
+    assert await s.r.compression_tick()=='reclaimed'
+    assert (root/'0.jpg').exists() and not (root/'1.jpg').exists() and not (root/'2.jpg').exists()
+    async with s.sessions() as db:
+        f=await db.get(WorkVersionFile,fid)
+        assert (f.file_hash,f.file_size)==(orig_hash,orig_size)
+        # Historical version has >2 pages even if current metadata changes.
+        await db.execute(update(Work).values(page_count=1))
+        await db.commit()
+    raw,mime=await s.r.library.media('illust',42,1,fid)
+    assert hashlib.sha256(raw).hexdigest()==orig_hash and mime=='image/jpeg'
+    report=await c.audit_batch()
+    assert {r['state'] for r in report['items']}=={'verified_raw','verified_compressed'}
+    assert (await c.backfill_batch())['queued']==0

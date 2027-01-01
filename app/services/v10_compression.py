@@ -14,12 +14,17 @@ from app.repositories.v10_archive import ArchiveRepository
 from app.storage.transparent_storage import Asset, TransparentStorage
 
 
+class ReclaimDeferred(Exception):pass
+
+
 class CompressionService:
-    def __init__(self, session_factory, queue, storage: TransparentStorage, *, admission=None, max_attempts=3, retry_delay_ms=60000):
+    def __init__(self, session_factory, queue, storage: TransparentStorage, *, admission=None, max_attempts=3, retry_delay_ms=60000, allow_reclaim=False):
         self.session_factory = session_factory
         self.queue = queue
         self.storage = storage
         self.admission=admission
+        self.allow_reclaim=allow_reclaim
+        self.audit_lock=asyncio.Lock()
         if not 1<=max_attempts<=10 or not 1<=retry_delay_ms<=3_600_000:
             raise ValueError('Invalid compression retry settings')
         self.max_attempts,self.retry_delay_ms=max_attempts,retry_delay_ms
@@ -54,8 +59,9 @@ class CompressionService:
         """Called after DB commit. A bounded backfill recovers missing tasks."""
         rows = await self._load(self._select_assets().where(WorkVersionFile.version_id==version_id,WorkVersionFile.file_type=='image',WorkVersionFile.page_index>0))
         accepted = 0
+        pending=await asyncio.to_thread(self.storage.pending_assets,[a for _,a in rows],reclaim=self.allow_reclaim)
         for file_id, asset in rows:
-            if asset.eligible:
+            if asset in pending:
                 result = await self.queue.enqueue(file_id)
                 if result=='full':
                     break
@@ -71,8 +77,9 @@ class CompressionService:
             raise ValueError('Invalid scan bounds')
         rows = await self._load(self._select_assets().where(WorkVersionFile.id>after_id,WorkVersionFile.file_type=='image',WorkVersionFile.page_index>0).order_by(WorkVersionFile.id).limit(limit))
         cursor, accepted = after_id, 0
+        pending=await asyncio.to_thread(self.storage.pending_assets,[a for _,a in rows],reclaim=self.allow_reclaim)
         for file_id, asset in rows:
-            if asset.eligible:
+            if asset in pending:
                 result = await self.queue.enqueue(file_id,backfill=True)
                 if result=='full':
                     return {'next_cursor':cursor,'queued':accepted,'full':True,'end':False}
@@ -80,20 +87,50 @@ class CompressionService:
             cursor=file_id
         return {'next_cursor':cursor,'queued':accepted,'full':False,'end':len(rows)<limit}
 
+    async def audit_batch(self,after_id=0,*,limit=16):
+        if not 1<=limit<=32 or after_id<0:raise ValueError('Invalid audit cursor/limit')
+        if self.audit_lock.locked():return {'busy':True,'next_cursor':after_id,'items':[]}
+        async with self.audit_lock:
+            rows=await self._load(self._select_assets().where(WorkVersionFile.id>after_id,
+                WorkVersionFile.file_type=='image').order_by(WorkVersionFile.id).limit(limit))
+            items=[]
+            for fid,asset in rows:
+                report=await asyncio.to_thread(self.storage.audit,asset)
+                items.append(dict(file_id=fid,**report))
+            return {'busy':False,'next_cursor':rows[-1][0] if rows else after_id,
+                    'end':len(rows)<limit,'items':items}
+
     async def run_one(self):
         """Claim one file, renew lease while a blocking codec runs off-loop.
 
-        First-phase worker never deletes originals; later runtime integration
-        must coordinate deletion with the V10 publish/access policies. Exceptions are retried with bounded backoff and then held for review.
+        Publish without deletion first. Explicitly enabled reclaim is a second
+        locked transaction with a fresh lease, unchanged DB registration and
+        durable payload/manifest verification. Failures retain the source
+        unless deletion itself already committed.
         """
         claim = await self.queue.claim()
         if claim is None:
             return None
+        lost=False
         async def heartbeat():
-            while True:
-                await asyncio.sleep(self.queue.lease_ms / 3000)
-                if not await self.queue.renew(claim):
-                    return
+            nonlocal lost
+            try:
+                while True:
+                    await asyncio.sleep(self.queue.lease_ms / 3000)
+                    if not await self.queue.renew(claim):
+                        lost=True;return
+            except Exception:
+                lost=True
+        async def guard_reclaim():
+            if lost or not self.allow_reclaim or (await self.queue.status())['paused']:
+                raise ReclaimDeferred('Reclaim not permitted')
+            if await self.resolve(claim.file_id)!=asset:
+                raise ReclaimDeferred('File registration changed')
+            if not await self.queue.renew(claim):
+                raise ReclaimDeferred('Lease lost')
+        loop=asyncio.get_running_loop()
+        def before_unlink():
+            asyncio.run_coroutine_threadsafe(guard_reclaim(),loop).result(timeout=30)
         hb = asyncio.create_task(heartbeat())
         task = None
         try:
@@ -101,20 +138,32 @@ class CompressionService:
             if asset is None:
                 result = 'missing_registration'
             else:
-                reason=await self.admission(asset) if self.admission else None
-                if reason:
-                    return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms) else 'lease_lost'
-                task = asyncio.create_task(asyncio.to_thread(self.storage.compress, asset, remove_original=False))
+                existing=self.allow_reclaim and await asyncio.to_thread(self.storage.has_committed,asset)
                 try:
-                    result = await asyncio.shield(task)
+                    if existing:
+                        # Already-published payload needs no new archive staging.
+                        # It can be reclaimed even when new conversions are gated.
+                        task=asyncio.create_task(asyncio.to_thread(self.storage.reclaim,asset,before_unlink=before_unlink))
+                        result=await asyncio.shield(task)
+                    else:
+                        reason=await self.admission(asset) if self.admission else None
+                        if reason:
+                            return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms) else 'lease_lost'
+                        task=asyncio.create_task(asyncio.to_thread(self.storage.compress,asset,remove_original=False))
+                        result=await asyncio.shield(task)
+                        if self.allow_reclaim and result in ('compressed','already_compressed'):
+                            task=asyncio.create_task(asyncio.to_thread(self.storage.reclaim,asset,before_unlink=before_unlink))
+                            result=await asyncio.shield(task)
                 except asyncio.CancelledError:
-                    await task
+                    if task:await task
                     raise
             if not await self.queue.finish(claim):
                 return 'lease_lost'
             return result
+        except ReclaimDeferred:
+            return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms) else 'lease_lost'
         except Exception as exc:
-            # Raw originals remain intact. Bound retries, hold failure IDs for
+            # Originals remain intact if validation failed before deletion. Bound retries, hold failure IDs for
             # explicit inspection/retry without allowing them to vanish.
             held=claim.attempts+1>=self.max_attempts
             saved=await self.queue.defer(claim,delay_ms=min(86_400_000,self.retry_delay_ms*2**claim.attempts),

@@ -32,6 +32,7 @@ class V10Settings(BaseSettings):
     mount_point: Path = Path('/data')
     enable_sync: bool = False
     enable_compression: bool = False
+    reclaim_originals: bool = False
     request_interval_seconds: float = Field(2, ge=1, le=60)
     archive_workers: int = Field(2, ge=1, le=8)
     compression_workers: int = Field(4, ge=1, le=12)
@@ -83,6 +84,8 @@ class V10Settings(BaseSettings):
             raise ValueError('Explicit non-root archive mount required')
         if not self.all_archive_min_free_gib < self.all_image_min_free_gib < self.secondary_image_min_free_gib:
             raise ValueError('Disk thresholds must be strictly ordered')
+        if self.reclaim_originals and not self.enable_compression:
+            raise ValueError('Original reclaim requires compression rollout')
         if self.compression_workers*self.codec_threads>24:
             raise ValueError('Compression threads exceed current 24-thread safety budget')
         return self

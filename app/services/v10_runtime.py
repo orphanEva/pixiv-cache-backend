@@ -243,14 +243,14 @@ class V10Runtime:
         return {'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
                 'archive_queue':await self.archive_worker.queue.status(),'compression_queue':await self.compression.queue.status(),
                 'auxiliary_accounts':self.archive_worker.auxiliary.status() if self.archive_worker.auxiliary else {'configured':0,'busy':0,'auth_cooldown':0},
-                'sync_rollout_enabled':self.allow_sync,'compression_rollout_enabled':self.allow_compression,'workers_running':len([t for t in self.tasks if not t.done()])}
+                'sync_rollout_enabled':self.allow_sync,'compression_rollout_enabled':self.allow_compression,'original_reclaim_enabled':self.compression.allow_reclaim,'workers_running':len([t for t in self.tasks if not t.done()])}
 
 
 def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,mount_point:Path,
                      main_account_id,deployment_id,avatar_http_client=None,codec=None,disk_policy=None,
                      allow_compression=False,archive_workers=1,compression_workers=2,
                      archive_capacity=10000,compression_capacity=3000,poll_seconds=1,
-                     volume_id=None,allow_sync=True,database_identity=None,require_empty_redis=False,auxiliary_clients=()):
+                     volume_id=None,allow_sync=True,database_identity=None,require_empty_redis=False,auxiliary_clients=(),allow_reclaim=False):
     mount=ArchiveMount.verify(storage_root,mount_point,volume_id)
     if Path(materializer.root).resolve()!=mount.root:
         raise ValueError('Materializer root differs from guarded archive')
@@ -259,7 +259,8 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
     disk=disk_policy or DiskAdmissionPolicy()
     if disk.secondary_images_ready:
         raise ValueError('Secondary image rollout requires verified original cleanup (not yet enabled)')
-    storage=TransparentStorage(mount.root,codec)
+    if allow_reclaim and not allow_compression:raise ValueError('Reclaim requires compression rollout')
+    storage=TransparentStorage(mount.root,codec,mount_guard=mount)
     aq=ArchiveDispatchQueue(redis,max_pending=archive_capacity)
     cq=CompressionQueue(redis,max_pending=compression_capacity,default_paused=True)
 
@@ -272,7 +273,7 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
             return 'compression_disk_reserve'
         return None
 
-    compression=CompressionService(sessions,cq,storage,admission=compression_admission)
+    compression=CompressionService(sessions,cq,storage,admission=compression_admission,allow_reclaim=allow_reclaim)
     archive=ArchiveService(sessions,redis,client,materializer,storage,compression,primary=True)
     profiles=AuthorProfileService(sessions,redis,client,AvatarStorage(mount.root,avatar_http_client,mount_guard=mount),
                                   main_account_id=main_account_id,disk_policy=disk) if avatar_http_client is not None else None

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import shutil
 from contextlib import AsyncExitStack
 
@@ -16,6 +17,7 @@ from app.core.v10_mount import ArchiveMount
 from app.services.v10_runtime import assemble_runtime
 from app.storage.local_storage import LocalStorage
 from app.storage.transparent_storage import JxlCodec
+from app.storage.v10_codec_selftest import verify_codec
 from app.v10_app import create_app
 
 
@@ -78,9 +80,11 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
         codec=JxlCodec(threads=settings.codec_threads),allow_sync=settings.enable_sync,
         allow_compression=settings.enable_compression,archive_workers=settings.archive_workers,
         compression_workers=settings.compression_workers,archive_capacity=settings.archive_capacity,
-        compression_capacity=settings.compression_capacity,auxiliary_clients=auxiliary)
+        compression_capacity=settings.compression_capacity,auxiliary_clients=auxiliary,allow_reclaim=settings.reclaim_originals)
     async def verify():
         await verify_queue(client_redis)
+        if settings.reclaim_originals:
+            await asyncio.to_thread(verify_codec,JxlCodec(threads=settings.codec_threads))
     async def close():
         async with AsyncExitStack() as stack:
             stack.push_async_callback(engine.dispose)

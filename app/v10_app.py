@@ -85,6 +85,12 @@ def create_app(runtime,*,api_key,start_workers=True,verify_dependencies=None,clo
         try:return {'paused':await runtime.set_compression_paused(False)}
         except (ValueError,ArchiveStorageError) as exc:raise HTTPException(409,str(exc)) from exc
 
+    @ops.get('/api/compression/audit')
+    async def compression_audit(after_id:int=Query(0,ge=0),limit:int=Query(16,ge=1,le=32)):
+        try:runtime.mount.check()
+        except ArchiveStorageError as exc:raise HTTPException(409,'Archive mount unavailable') from exc
+        return await runtime.compression.audit_batch(after_id,limit=limit)
+
     @ops.get('/api/compression/failures')
     async def compression_failures(cursor:int=Query(0,ge=0),count:int=Query(100,ge=1,le=500)):
         return await runtime.compression.queue.failed(cursor,count)

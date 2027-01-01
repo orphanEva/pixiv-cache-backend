@@ -34,6 +34,7 @@ def config(**kwargs):
     ('request_interval_seconds',0),
     ('compression_workers',12),
     ('deployment_id','short'),
+    ('reclaim_originals',True),
 ])
 def test_invalid_config(key,value):
     overrides={key:value}
@@ -129,3 +130,19 @@ async def test_redis_guards(aof,status,policy,ok):
     if ok:await verify_redis(Redis())
     else:
         with pytest.raises(RuntimeError):await verify_redis(Redis())
+
+async def test_reclaim_real_codec_probe_blocks_start(volume,monkeypatch):
+    for key in ('ALL_PROXY','HTTP_PROXY','HTTPS_PROXY','all_proxy','http_proxy','https_proxy'):
+        monkeypatch.delenv(key,raising=False)
+    monkeypatch.setattr('app.v10_boot.shutil.which',lambda name:'/fake/'+name)
+    def reject(codec):raise RuntimeError('codec probe failed')
+    monkeypatch.setattr('app.v10_boot.verify_codec',reject)
+    engine=create_async_engine('sqlite+aiosqlite:///:memory:')
+    queue=fakeredis.aioredis.FakeRedis(decode_responses=True)
+    async def check(r):pass
+    app=build_app(config(storage_root=volume,mount_point=volume,enable_compression=True,reclaim_originals=True),
+        engine_factory=lambda *a,**k:engine,redis_factory=lambda *a,**k:queue,verify_queue=check)
+    with pytest.raises(RuntimeError,match='codec probe failed'):
+        async with app.router.lifespan_context(app):pass
+    assert not await queue.get(BINDING_KEY)
+    await queue.aclose()

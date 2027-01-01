@@ -79,9 +79,11 @@ default. Turning a rollout flag on does **not** automatically resume a fresh
 Redis deployment; authenticated POST to the corresponding resume endpoint is
 also required. Existing pause flags persist across restarts when the rollout
 is enabled. Setting an enable flag false forces that group paused. Stop/pause
-does not delete jobs. Rebuilds/startup do not delete raw images. Compression
-currently retains original files, increasing storage use. Do not enable it for
-a full archive until the safe-original-cleanup release gate passes.
+does not delete jobs. Rebuilds/startup do not delete raw images. Compression defaults to retaining
+originals. A separate `V10_RECLAIM_ORIGINALS=false` flag is now implemented;
+do not enable until real-codec, isolated deployment and explicit release checks
+have passed. When enabled with compression, startup rejects failed real-codec
+acceptance and fresh Redis still starts the queue paused.
 
 The legacy frontend is not yet adapted to the V10 API; not all old endpoints
 are implemented. The old branch and default Compose are preserved.
@@ -114,3 +116,45 @@ raw deletion is enabled in this checkpoint.
 - Only verified primary work status can change remote access. Local repair,
   auxiliary/old account, author and series observations remain for inspection.
   No server-side forced requeue of those categories yet, no deletion.
+
+## Original reclaim and integrity audit (checkpoint 10)
+
+The production image contains cjxl/djxl. After the Docker build, independently
+run the disposable synthetic codec gate without attaching either databases or
+the live archive:
+
+```sh
+docker run --rm --network none --entrypoint python pixiv-cache-backend:v10 -m app.storage.v10_codec_selftest
+```
+
+This generates synthetic PNG and JPEG inside container temp storage, compresses,
+validates, simulates interruption before unlink, reclaims those **temporary test
+files**, and verifies compressed-only decoding. It never accesses /data/pixiv
+or the application DB/Redis. The default integration test is skipped when
+actual cjxl/djxl are absent; reversible stub tests are not proof of real codec
+behavior. Do not change the production flag or run any service yet.
+
+When the later release gate passes, `V10_ENABLE_COMPRESSION=true` and
+`V10_RECLAIM_ORIGINALS=true` are both needed, and compression must separately
+be resumed. Each original is reclaimed only after the committed payload and
+manifest are durably verified, PNG metadata and decoded samples match the
+registered original, and the queue lease / file registration / mount are still
+valid. An interrupted or failed check prior to unlink leaves the original.
+There is no backup; later physical corruption cannot be repaired from the
+removed original, and real power-loss durability depends on disk/filesystem.
+PNG byte SHA in MySQL remains the original provenance hash; reconstructed PNG
+has equivalent native pixels/metadata but may differ byte-for-byte. JPEG
+returns original encoded bytes.
+
+`GET /api/compression/audit?after_id=0&limit=16` (API key, up to 32 registered
+images per call) returns per-file states, raw/compressed logical byte sizes and
+a next cursor. It does not requeue, re-encode, repair or delete media. It verifies
+raw hash if present, compressed payload hash, manifest seal and decode. On PNG
+with raw present it additionally compares exact extracted metadata/native
+sample digest. Hashless or corrupt files are reported separately. For
+compressed-only legacy sidecars an unsealed flag is reported. Manifest seal
+detects accidental corruption but is not a cryptographic signature or backup.
+The scan uses one in-process audit slot, tests on synthetic samples first.
+Structural backfill checks skip known successful/unsupported conversions, they
+do not replace full audits. Temporary decode still uses bounded-by-image
+software checks and OS temp files, not a persistent decoded image copy.
