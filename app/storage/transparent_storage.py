@@ -221,7 +221,9 @@ class TransparentStorage:
             if entry is None:
                 if not raw.is_file() or raw.stat().st_size != asset.original_size:
                     raise ValueError("Raw file size does not match DB registration")
-                return raw.read_bytes()
+                data=raw.read_bytes()
+                if asset.original_hash:self._check_original(asset,data)
+                return data
             if raw.exists():
                 data = raw.read_bytes()
                 self._check_original(asset, data)
@@ -288,6 +290,75 @@ class TransparentStorage:
 
     def verify(self, asset: Asset) -> bool:
         return self.audit(asset)['state'] in ('verified_both','verified_compressed','verified_raw')
+
+    @staticmethod
+    def _exact_file(path,asset):
+        if not asset.original_hash or not re.fullmatch(r'[0-9a-fA-F]{64}',asset.original_hash):
+            return False
+        try:
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,'rb') as handle:
+                st=os.fstat(handle.fileno())
+                return (stat.S_ISREG(st.st_mode) and st.st_size==asset.original_size
+                        and hashlib.file_digest(handle,'sha256').hexdigest()==asset.original_hash.lower())
+        except OSError:
+            return False
+
+    def exact_raw(self,asset):
+        version,raw=self._paths(asset)
+        with self._locked(version,shared=True):
+            # A wholly malformed manifest cannot be safely reconstructed from
+            # one file: other entries may be the only copy of their asset.
+            self._manifest(version)
+            return self._exact_file(raw,asset)
+
+    def install_verified_original(self,asset,candidate=None,*,before_publish=None):
+        """Restore the registered original bytes, never change DB identity.
+        Only a valid existing manifest may be edited. A bad per-file compressed
+        entry is retired AFTER the exact raw file is durable. Its payload is
+        not deleted; a later compressor may replace that orphan safely.
+        """
+        version,raw=self._paths(asset)
+        with self._locked(version):
+            manifest=self._manifest(version)
+            if not self._exact_file(raw,asset):
+                if (candidate is None or candidate.resolve(strict=True)!=candidate
+                        or not candidate.is_relative_to(version) or candidate==raw
+                        or not self._exact_file(candidate,asset)):
+                    raise ValueError('Repair candidate differs from original registration')
+                verified_fp=sync_file(candidate)
+                if not self._exact_file(candidate,asset):raise ValueError("Repair candidate changed")
+                # Pin directory and check mount/registration/lease immediately
+                # before atomically replacing only the broken registered path.
+                parent_fd=os.open(raw.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                source_fd=None
+                try:
+                    source_fd=os.open(candidate.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                    candidate_fp=fingerprint(os.stat(candidate.name,dir_fd=source_fd,follow_symlinks=False))
+                    if candidate_fp!=verified_fp:raise ValueError("Repair candidate changed")
+                    if before_publish:before_publish()
+                    self._check_mount()
+                    if (fingerprint(os.stat(candidate.name,dir_fd=source_fd,follow_symlinks=False))!=candidate_fp
+                            or fingerprint(os.fstat(parent_fd))[:2]!=fingerprint(raw.parent.stat())[:2]):
+                        raise ValueError('Repair destination or candidate changed')
+                    if raw.is_symlink() or (raw.exists() and not raw.is_file()):
+                        raise ValueError('Unsafe repair destination')
+                    os.replace(candidate.name,raw.name,src_dir_fd=source_fd,dst_dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+                finally:
+                    if source_fd is not None:os.close(source_fd)
+                    os.close(parent_fd)
+            if not self._exact_file(raw,asset):
+                raise ValueError('Repaired raw file failed verification')
+            sync_file(raw)
+            sync_dir(raw.parent)
+            if asset.file_path in manifest['files'] or asset.file_path in manifest.get('skips',{}):
+                if before_publish:before_publish()
+                self._check_mount()
+                manifest['files'].pop(asset.file_path,None)
+                manifest.get('skips',{}).pop(asset.file_path,None)
+                self._write_manifest(version,manifest)
+            return 'repaired'
 
     def has_committed(self,asset):
         """Structural check only; reclaim still fully verifies before unlink."""

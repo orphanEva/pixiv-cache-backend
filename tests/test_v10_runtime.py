@@ -336,3 +336,105 @@ async def test_reclaim_worker_registration_and_historical_read(system,monkeypatc
     report=await c.audit_batch()
     assert {r['state'] for r in report['items']}=={'verified_raw','verified_compressed'}
     assert (await c.backfill_batch())['queued']==0
+
+
+async def test_manual_local_requeue_repairs_and_preserves_ledger_scope(system,monkeypatch):
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    path=s.root/'illust/42/versions/1/1.jpg'
+    data=path.read_bytes()
+    path.unlink()
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).reason=='local_repair_required'
+    async with s.sessions() as db:
+        row=(await db.scalars(select(ResourceStatus))).one()
+        assert (row.scope,row.status,row.missing_count)==('local:10','local_repair_required',0)
+        assert row.next_check_at>now()
+    # A normal job respects cooldown. Explicit repair bypasses local cooldown,
+    # not account, mount, pacing, or primary identity requirements.
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='cooldown'
+    calls=[]
+    async def candidate(snapshot,asset,destination):
+        calls.append(asset.file_path);destination.write_bytes(data)
+    monkeypatch.setattr(s.r.archive_worker.archive.materializer,'fetch_repair_candidate',candidate,raising=False)
+    app=create_app(s.r,api_key='a'*32,start_workers=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as c:
+        assert (await c.post('/api/resources/requeue?mode=local')).status_code==401
+        c.headers['X-API-Key']='a'*32
+        assert (await c.get('/api/resources?mode=local')).json()['items'][0]['scope']=='local:10'
+        assert (await c.post('/api/resources/requeue?mode=local')).json()['queued']==1
+        assert (await s.r.archive_tick()).outcome=='repaired'
+        assert path.read_bytes()==data and calls==['1.jpg']
+        assert (await c.get('/api/resources?mode=local')).json()['items']==[]
+        assert (await c.post('/api/resources/repair/illust/123')).status_code==404
+        assert (await c.post('/api/resources/repair/illust/42')).json()['outcome']=='queued'
+        assert (await s.r.archive_tick()).outcome=='repaired'
+    async with s.sessions() as db:
+        row=(await db.scalars(select(ResourceStatus))).one()
+        assert row.scope=='local:10' and row.status=='recovered'
+
+
+async def test_repair_queue_upgrade_and_running_conflict(system):
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    job=await s.aq.claim()
+    args=dict(account_id=10,work_type='illust',pixiv_id=42,author_id=1,recheck=True,manual_recheck=True,repair=True)
+    assert await s.aq.enqueue(**args)=='repair_busy'
+    assert await s.aq.finish(job)
+    assert await enqueue(s)=='queued'
+    assert await s.aq.enqueue(**args)=='duplicate'
+    job=await s.aq.claim()
+    assert job.repair and job.recheck and job.manual_recheck
+    assert await s.aq.finish(job)
+
+
+async def test_repair_corrupt_compressed_entry_uses_verified_raw(system,monkeypatch):
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    await s.r.set_compression_paused(False)
+    assert await s.r.compression_tick()=='compressed'
+    from pathlib import Path
+    folder=s.root/'illust/42/versions/1'
+    stored=next(folder.glob('*.jxl'))
+    raw=Path(str(stored)[:-4])
+    original=raw.read_bytes()
+    stored.write_bytes(b'corrupted payload')
+    async def unexpected(*args):pytest.fail('Remote download not needed')
+    monkeypatch.setattr(s.r.archive_worker.archive.materializer,'fetch_repair_candidate',unexpected,raising=False)
+    assert (await s.r.rechecks.repair_work('illust',42))['outcome']=='queued'
+    assert (await s.r.archive_tick()).outcome=='repaired'
+    assert raw.read_bytes()==original and stored.exists()
+    from app.storage.transparent_storage import MANIFEST
+    import json
+    manifest=json.loads((folder/MANIFEST).read_text())
+    assert raw.name not in manifest['files']
+
+
+async def test_repair_reclaimed_corrupt_payload_exact_original(system,monkeypatch):
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    folder=s.root/'illust/42/versions/1'
+    original=(folder/'1.jpg').read_bytes()
+    await s.r.set_compression_paused(False)
+    s.r.compression.allow_reclaim=True
+    assert await s.r.compression_tick()=='reclaimed'
+    assert not (folder/'1.jpg').exists()
+    (folder/'1.jpg.jxl').write_bytes(b'broken')
+    calls=[]
+    async def candidate(snapshot,asset,destination):
+        calls.append(asset.file_path);destination.write_bytes(original)
+    monkeypatch.setattr(s.r.archive_worker.archive.materializer,'fetch_repair_candidate',candidate,raising=False)
+    assert (await s.r.rechecks.repair_work('illust',42))['outcome']=='queued'
+    assert (await s.r.archive_tick()).outcome=='repaired'
+    assert calls==['1.jpg'] and (folder/'1.jpg').read_bytes()==original
+    async with s.sessions() as db:
+        from app.models.v10 import WorkVersion
+        assert len((await db.scalars(select(WorkVersion))).all())==1

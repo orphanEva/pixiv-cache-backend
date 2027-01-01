@@ -23,6 +23,7 @@ from app.core.errors import (
 from app.core.redis_lock import RenewingRedisLock
 from app.repositories.v10_archive import ArchiveRepository, RegisteredFile, namespace, V10Conflict
 from app.storage.transparent_storage import Asset
+from app.services.v10_repair import RepairService
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class ArchiveService:
         self.compression = compression
         self.primary = primary
         self.deep_image_check = deep_image_check
+        self.repair_service=RepairService(storage,materializer)
 
     async def _guard(self, lease):
         lease.ensure_alive()
@@ -109,15 +111,17 @@ class ArchiveService:
     def _image_names(files):
         return {f.file_path for f in files if f.file_type == 'image'}
 
-    async def _mark_validated(self, lease, snapshot, work, version):
+    async def _mark_validated(self, lease, snapshot, work, version, *, outcome='unchanged'):
         async with self.sessions() as session:
             repo = ArchiveRepository(session)
             await repo.mark_validated(snapshot, expected_version=work.current_version_no)
             await self._guard(lease)
             await session.commit()
-        return await self._result('unchanged', work, version, queue=True, status='active')
+        return await self._result(outcome, work, version, queue=True, status='active')
 
-    async def archive(self, kind, pixiv_id, *, recheck=False, before_download=None):
+    async def archive(self, kind, pixiv_id, *, recheck=False, before_download=None, repair=False):
+        if repair and (not recheck or not self.primary):
+            raise PrimaryArchiveRequired("Repair requires explicit primary recheck")
         kind = namespace(kind)
         pixiv_id = int(pixiv_id)
         if pixiv_id <= 0:
@@ -141,7 +145,7 @@ class ArchiveService:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise PixivUnavailableError('Archive writer busy') from exc
-            return await self._archive(lease, kind, pixiv_id, recheck=recheck, before_download=before_download)
+            return await self._archive(lease, kind, pixiv_id, recheck=recheck, before_download=before_download,repair=repair)
         finally:
             if fd is not None:
                 os.close(fd)
@@ -159,8 +163,9 @@ class ArchiveService:
             await self._guard(lease)
             self.materializer.quarantine_uncommitted_version(snapshot.work_type, snapshot.pixiv_id, number)
 
-    async def _archive(self, lease, kind, pixiv_id, *, recheck, before_download):
+    async def _archive(self, lease, kind, pixiv_id, *, recheck, before_download, repair=False):
         work, version, files = await self._load(kind, pixiv_id)
+        damaged=[]
         if work:
             # Do not reactivate previously restricted resources based on local files.
             if not recheck and work.status != 'active':
@@ -168,7 +173,11 @@ class ArchiveService:
             if recheck and not self.primary:
                 raise PrimaryArchiveRequired('Existing work requires primary recheck')
             available = await self._available(work, version, files)
-            if not available:
+            if repair:
+                damaged=await self.repair_service.inspect(self._assets(version,files))
+                if not available and not damaged:
+                    return await self._result('needs_repair', work, version)
+            elif not available:
                 return await self._result('needs_repair', work, version)
             if not recheck:
                 return await self._result('already_archived', work, version, queue=True)
@@ -190,6 +199,26 @@ class ArchiveService:
         if namespace(snapshot.work_type) != kind or snapshot.pixiv_id != pixiv_id:
             raise ValueError('Remote identity mismatch')
 
+        if repair and work:
+            if (snapshot.version_token!=version.version_token or snapshot.work_type.value!=work.type
+                    or str(snapshot.author_id)!=work.author_id):
+                return await self._result('repair_version_changed',work,version)
+            if not damaged:
+                return await self._mark_validated(lease,snapshot,work,version,outcome='repaired')
+            original_signature=[(f.id,f.file_path,f.file_hash,f.file_size,f.file_type,f.page_index) for f in files]
+            async def guard_repair():
+                await self._guard(lease)
+                current,registered,current_files=await self._load(kind,pixiv_id)
+                if (current is None or current.id!=work.id or registered.id!=version.id
+                        or registered.storage_path!=version.storage_path or current.status!=work.status
+                        or [(f.id,f.file_path,f.file_hash,f.file_size,f.file_type,f.page_index) for f in current_files]!=original_signature):
+                    raise V10Conflict('Repair registration changed')
+                if before_download is not None:await before_download(snapshot)
+                await self._guard(lease)
+            await self.repair_service.apply(snapshot,damaged,guard_repair)
+            if not await self._available(work,version,files):
+                return await self._result('needs_repair',work,version)
+            return await self._mark_validated(lease,snapshot,work,version,outcome='repaired')
         previous_images = self._image_names(files)
         if work and kind == 'novel':
             # Missing remote inline references may mean a transient lookup

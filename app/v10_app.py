@@ -1,5 +1,6 @@
 """Isolated V10 ASGI factory. Explicit injected runtime; never import V9 app."""
 from contextlib import asynccontextmanager
+from typing import Literal
 from fastapi import FastAPI,APIRouter,Depends,Header,HTTPException,Query
 from fastapi.responses import JSONResponse
 from app.api.v10_library import make_library_router
@@ -62,17 +63,27 @@ def create_app(runtime,*,api_key,start_workers=True,verify_dependencies=None,clo
         except (ArchiveStorageError,ValueError) as exc:raise HTTPException(409,str(exc)) from exc
 
     @ops.get('/api/resources')
-    async def resources(limit:int=Query(100,ge=1,le=500),offset:int=Query(0,ge=0,le=100000)):
-        items=await runtime.rechecks.list(limit,offset)
+    async def resources(limit:int=Query(100,ge=1,le=500),offset:int=Query(0,ge=0,le=100000),mode:Literal["remote","local"]|None=None):
+        items=await runtime.rechecks.list(limit,offset,mode)
         return {'items':items,'next_offset':offset+len(items) if len(items)==limit else None}
 
     @ops.post('/api/resources/requeue')
-    async def requeue(limit:int=Query(100,ge=1,le=100),after_kind:str|None=None,after_id:str|None=None):
+    async def requeue(limit:int=Query(100,ge=1,le=100),after_kind:str|None=None,after_id:str|None=None,mode:Literal["remote","local"]="remote"):
         if not runtime.allow_sync:raise HTTPException(409,'Sync rollout is not enabled')
         try:
             runtime.mount.check()
-            return await runtime.rechecks.dispatch(manual=True,limit=limit,after_kind=after_kind,after_id=after_id)
+            return await runtime.rechecks.dispatch(manual=True,limit=limit,after_kind=after_kind,after_id=after_id,local=mode=="local")
         except (ValueError,ArchiveStorageError) as exc:raise HTTPException(409,str(exc)) from exc
+
+    @ops.post('/api/resources/repair/{kind}/{pixiv_id}')
+    async def repair_work(kind:Literal['novel','illust'],pixiv_id:str):
+        if not runtime.allow_sync:raise HTTPException(409,'Sync rollout is not enabled')
+        try:
+            runtime.mount.check()
+            result=await runtime.rechecks.repair_work(kind,pixiv_id)
+        except (ValueError,ArchiveStorageError) as exc:raise HTTPException(409,str(exc)) from exc
+        if result is None:raise HTTPException(404,'Archived work not found')
+        return result
 
     @ops.get('/api/compression/status')
     async def compression_status():return await runtime.compression.queue.status()

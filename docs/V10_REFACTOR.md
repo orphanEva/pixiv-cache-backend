@@ -86,3 +86,24 @@ when remote service and local policies allow. No schema, Redis layout,
 production files, or deployment changes. See V10_DEPLOYMENT.md.
 
 Checkpoint 12 selected V10 + legacy adapter regression: 144 passed, 1 real-codec test skipped; no live Pixiv or production MySQL/Redis requests.
+
+### Checkpoint 13: explicit local repair and resource requeue
+
+Manual current-version audit/repair queue flag, backward-compatible with
+old payloads. Local failure ledger batch requeue and targeted work endpoint,
+pending upgrade, incompatible running conflict, explicit local cooldown
+bypass; primary identity/pause/disk/mount/lease/registration guards retained.
+Verified remote snapshot token, type and author must still match. Only
+damaged registered image/novel body candidates fetched via bounded existing
+CDN transport, no redirects; exact original hash/size required. Local
+valid raw with a broken compressed entry needs no download. Raw publication
+is atomic, fsynced and fenced under version lock; retire the per-file
+manifest entry after durable raw, preserve orphan compressed payload.
+No immutable historical version or file registration changed. Ordinary
+archive fast path remains cheap; raw reads verify known SHA256. Whole
+manifest corruption, missing registration/hash/directory, changed remote
+version, damaged unsupported media and historical repair remain held for
+reconciliation. Non-work/other-account/unknown-owner ledger rows remain
+inspectable. No new DDL, production rollout or archive backup.
+
+Checkpoint 13 selected V10 + legacy adapter regression: 153 passed, 1 real-codec test skipped; simulated remote transport, isolated SQLite and fake Redis.

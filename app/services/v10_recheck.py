@@ -11,6 +11,7 @@ from app.queues.v10_archive_dispatch import SyncControl, positive_id
 from app.core.redis_lock import RenewingRedisLock
 
 REMOTE_STATES=('suspected_missing','restricted','long_unavailable')
+LOCAL_STATES=('local_repair_required','archive_failed','retry_exhausted')
 
 
 class RecheckService:
@@ -20,28 +21,38 @@ class RecheckService:
         self.control=SyncControl(redis)
         self.interval,self.reservation=interval_seconds,reservation_seconds
 
-    def _remote_query(self):
+    def _resource_query(self,local=False):
         return (select(ResourceStatus,Work.type,func.coalesce(Work.author_id,ResourceStatus.author_id))
             .outerjoin(Work,and_(Work.work_kind==ResourceStatus.resource_type,Work.pixiv_id==ResourceStatus.resource_id))
             .join(Author,Author.id==func.coalesce(Work.author_id,ResourceStatus.author_id))
-            .where(ResourceStatus.scope=='primary:'+self.account,
-                   ResourceStatus.resource_type.in_(('novel','illust')),
-                   ResourceStatus.status.in_(REMOTE_STATES)))
+            .where(ResourceStatus.scope==('local:' if local else 'primary:')+self.account,
+                   ResourceStatus.resource_type.in_(('novel','illust')),Author.id!='0',
+                   ResourceStatus.status.in_(LOCAL_STATES if local else REMOTE_STATES)))
 
-    async def list(self,limit=100,offset=0):
+    async def list(self,limit=100,offset=0,mode=None):
         async with self.sessions() as s:
-            q=(select(ResourceStatus).where(ResourceStatus.status!='recovered'))
+            q=(select(ResourceStatus,Author.id.label('known_author'))
+                .outerjoin(Work,and_(Work.work_kind==ResourceStatus.resource_type,Work.pixiv_id==ResourceStatus.resource_id))
+                .outerjoin(Author,Author.id==func.coalesce(Work.author_id,ResourceStatus.author_id))
+                .where(ResourceStatus.status!='recovered'))
+            if mode is not None:
+                q=q.where(ResourceStatus.scope==('local:' if mode=='local' else 'primary:')+self.account)
             # All scopes are visible for inspection; only verified primary work
             # rows with author evidence are dispatchable by the current scheduler.
             q=q.order_by(ResourceStatus.last_failed_at.desc(),ResourceStatus.resource_type,
                          ResourceStatus.resource_id,ResourceStatus.scope).offset(offset).limit(limit)
-            rows=(await s.scalars(q)).all()
+            rows=(await s.execute(q)).all()
             return [dict(resource_type=r.resource_type,resource_id=r.resource_id,scope=r.scope,
                     status=r.status,title=r.title,author_id=r.author_id,archived=r.archived,
                     missing_count=r.missing_count,next_check_at=r.next_check_at,
-                    last_queued_at=r.last_queued_at) for r in rows]
+                    last_queued_at=r.last_queued_at,last_error_type=r.last_error_type,
+                    failure_count=r.failure_count,
+                    dispatchable=(r.resource_type in ('novel','illust') and aid not in (None,'0')
+                        and ((r.scope=='primary:'+self.account and r.status in REMOTE_STATES)
+                             or (r.scope=='local:'+self.account and r.status in LOCAL_STATES)))) for r,aid in rows]
 
-    async def dispatch(self,*,manual=False,limit=5,after_kind=None,after_id=None):
+    async def dispatch(self,*,manual=False,limit=5,after_kind=None,after_id=None,local=False):
+        if (local and not manual):raise ValueError('Local repair requires explicit manual request')
         if not 1<=limit<=100 or bool(after_kind)!=bool(after_id) or (after_kind and after_kind not in ('novel','illust')):
             raise ValueError('Invalid recheck batch or cursor')
         if after_id:after_id=positive_id(after_id)
@@ -53,7 +64,7 @@ class RecheckService:
             async with self.sessions() as s:
                 await ArchiveRepository(s).assert_schema()
                 at=now()
-                query=self._remote_query()
+                query=self._resource_query(local)
                 if manual:
                     if after_kind:
                         query=query.where(or_(ResourceStatus.resource_type>after_kind,
@@ -71,7 +82,7 @@ class RecheckService:
                     lease.ensure_alive()
                     if not await lease.lock.owned():raise RuntimeError('Recheck lease lost')
                     result=await self.queue.enqueue(account_id=self.account,work_type=typ or row.resource_type,
-                        pixiv_id=row.resource_id,author_id=aid,recheck=True,manual_recheck=manual)
+                        pixiv_id=row.resource_id,author_id=aid,recheck=True,manual_recheck=manual,repair=local)
                     if result not in ('queued','duplicate'):
                         outcome=result;break
                     row.last_queued_at=at
@@ -104,3 +115,18 @@ class RecheckService:
                 return dict(**stats,outcome=outcome)
         finally:
             await lease.release()
+
+    async def repair_work(self,kind,pixiv_id):
+        """Explicit targeted current-work audit/repair even without a ledger row."""
+        if kind not in ('novel','illust'):raise ValueError('Invalid work namespace')
+        wid=positive_id(pixiv_id)
+        if await self.control.paused():return {'outcome':'paused'}
+        async with self.sessions() as s:
+            repo=ArchiveRepository(s)
+            await repo.assert_schema()
+            work=await repo.get(kind,wid)
+            if work is None:return None
+            if work.author_id=='0':raise ValueError('Missing verified author identity')
+            result=await self.queue.enqueue(account_id=self.account,work_type=work.type,
+                pixiv_id=wid,author_id=work.author_id,recheck=True,manual_recheck=True,repair=True)
+            return {'outcome':result}

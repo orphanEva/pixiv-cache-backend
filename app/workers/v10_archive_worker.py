@@ -94,7 +94,7 @@ class ArchiveWorker:
             # A local complete archive is allowed even when image downloads are
             # gated. It never needs auth or remote requests for compression handoff.
             recheck=bool(claim.recheck or (work and work.status!='active'))
-            if await self.ledger.cooldown(claim,local=True):
+            if not claim.repair and await self.ledger.cooldown(claim,local=True):
                 return WorkerResult('cooldown' if await self.queue.finish(claim) else 'lease_lost')
             if work is None or recheck:
                 if not claim.manual_recheck and await self.ledger.cooldown(claim):
@@ -148,12 +148,14 @@ class ArchiveWorker:
                 if work is None or recheck:
                     if positive_id(await active_client.get_authenticated_user_id())!=active_account:
                         raise PixivAuthenticationError('Primary account mismatch')
-                result=await self.archive.archive(claim.kind,claim.pixiv_id,recheck=recheck,before_download=before_download)
+                result=await self.archive.archive(claim.kind,claim.pixiv_id,recheck=recheck,before_download=before_download,repair=claim.repair)
             if result.outcome=='needs_repair':
                 return await terminal('local_repair_required','MissingRegisteredFile',local=True)
+            if result.outcome=='repair_version_changed':
+                return await terminal('local_repair_required','RemoteVersionChanged',local=True)
             if result.outcome=='inline_images_deferred':
                 return await terminal('local_repair_required','InlineImagesDeferred',local=True)
-            if result.outcome not in ('already_archived','archived','updated','unchanged'):
+            if result.outcome not in ('already_archived','archived','updated','unchanged','repaired'):
                 return await terminal('archive_failed','UnexpectedArchiveOutcome',local=True)
             await self.ledger.recovered(claim,remote=used_primary and result.outcome!='already_archived',guard=guard)
             return WorkerResult(result.outcome if await self.queue.finish(claim) else 'lease_lost')

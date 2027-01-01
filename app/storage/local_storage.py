@@ -234,6 +234,34 @@ class LocalStorage:
         snapshot.metadata["archive_novel_image_names"] = [asset.filename for asset in saved]
         return files
 
+    async def fetch_repair_candidate(self, snapshot, asset, destination: Path):
+        """Fetch exactly one snapshot-scoped file into private scratch.
+        The V10 repair service independently checks its registered hash/size
+        before publishing; this method never writes the logical archive path.
+        """
+        if (destination.resolve()!=destination or not destination.is_relative_to(self.root.resolve())
+                or destination.exists() or destination.is_symlink()
+                or not 0<=asset.original_size<=self.settings.max_asset_bytes):
+            raise ArchiveStorageError('Unsafe or oversized repair candidate')
+        if self.mount_guard:self.mount_guard.check()
+        self._ensure_disk_space(asset.original_size)
+        if asset.file_type=='novel_txt' and snapshot.work_type==WorkType.NOVEL:
+            if snapshot.text_content is None:
+                raise ValueError('Missing remote novel text')
+            data=snapshot.text_content.encode('utf-8')
+            if len(data)!=asset.original_size:
+                raise ValueError('Novel original size differs')
+            destination.write_bytes(data)
+            return
+        if asset.file_type!='image':
+            raise ValueError('Unsupported repair file type')
+        matches=[a for a in snapshot.assets if a.page_index==asset.page_index and a.filename==asset.file_path]
+        if len(matches)!=1 or not safe_image_url(matches[0].url):
+            raise ValueError('No safe matching snapshot image')
+        async with self._http_client() as client:
+            await self._download_stream(client,matches[0].url,destination,
+                require_image=True,max_bytes=asset.original_size,follow_redirects=False)
+
     async def remote_images_match(self, snapshot: RemoteSnapshot, existing_assets) -> bool:
         """Deep-check remote still-image bytes against the current archived hashes."""
         expected = {

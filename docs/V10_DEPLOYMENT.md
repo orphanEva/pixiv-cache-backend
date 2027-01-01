@@ -257,3 +257,60 @@ frontier. The default endpoint adapter now reports this validation bit
 without changing V9's queue/scan algorithm. Redis reset after starting V10
 must not be treated as proof of completed handoffs; arrange full rescan
 before relying on SQL frontiers. No new API or automatic production changes.
+
+## Explicit registered-file repair (checkpoint 13)
+
+Authenticated control endpoints, requiring enabled sync rollout and valid
+archive mount. They publish jobs only and never directly contact Pixiv:
+
+- `GET /api/resources?mode=local` or `mode=remote`: current account local or
+  primary ledger; omitted mode still lists all scopes. Each observation
+  includes failure count, safe error type and dispatchable flag (scope,
+  category, known author eligibility; not a guarantee of remote access).
+- `POST /api/resources/requeue?mode=local&limit=100`: bounded keyset page of
+  unresolved local failures, including eligible unarchived failed jobs.
+  Pass last accepted `next_cursor.kind` / `next_cursor.id` as after_kind /
+  after_id to continue. If paused, full or repair_busy, retry without
+  advancing beyond the last accepted row. Default mode=remote retains the
+  previous primary-only negative recheck behavior.
+- `POST /api/resources/repair/{kind}/{pixiv_id}`: explicitly audit and repair
+  a single existing current work even without a failure row (namespace
+  novel/illust). Missing work is 404. Pending normal jobs are upgraded to
+  repair; an incompatible running job reports repair_busy, not success.
+  Repeated repair requests deduplicate. Local cooldown bypass is explicit
+  to manual repair, not automatic scheduler or regular remote recheck.
+
+A repair job uses the main account only, respects pause, mount, disk admission
+and shared request pacing. It audits current registered files locally, then
+checks the authenticated remote snapshot matches the current registered
+version token, category and author. For each damaged image/novel text file:
+use exact raw bytes already present if possible; otherwise fetch only that
+snapshot-scoped candidate into private scratch on the archive mount.
+The downloader selects the registered page/name, allows only Pixiv CDN HTTPS
+image URLs without redirects, and enforces a size bound. Under the existing
+version lock, check SHA256 and original size, fsync, confirm the same DB
+registration, work/queue lease and mount, then atomically restore the broken
+logical original. Retire only that file's old compressed manifest entry
+after the exact raw file is durable. The orphan compressed payload is not
+deleted; later compression can safely replace it. Other files, version
+numbers, original hashes and sizes are not modified. Every restored file is
+audited; interruption before candidate publication preserves prior bytes; an
+interruption between pages may leave individually repaired pages, not a
+transaction across the whole filesystem. A failed recheck never fabricates
+a new historical version or rewrites a registered hash. Valid hash-bearing
+raw files are now checked when read, not only by size.
+
+Explicit limitations: current versions only; missing DB registrations,
+wholly missing version folders, malformed whole manifests, missing original
+hash, unsupported damaged media (including Ugoira ZIP/metadata/MP4) or
+changed remote token/type/author need reconciliation and remain failures.
+No automatic recovery of historical data from a new version. A healthy
+compressed-only PNG continues to be verified at pixel/metadata level, not
+original PNG bitstream identity. A local exact-raw restoration does not
+delete other data or bypass the original reclaim rollout. Held compression
+failures can still require explicit compression retry.
+Author/series ledger observations, old/auxiliary/unknown-account scopes and
+resources lacking a known author remain inspectable but not dispatched.
+No alternate account permission inference; negative lookup stays in primary
+scope, local failure remains local. No archive backup is created. Production
+tests and explicit operational reconciliation remain release gates.

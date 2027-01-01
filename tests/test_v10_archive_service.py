@@ -226,3 +226,84 @@ async def test_concurrent_requests_publish_one_version(system):
     assert {a.outcome,b.outcome} == {'archived','already_archived'}
     assert a.version_id == b.version_id and system.client.calls == 1
     assert len(await versions(system)) == 1
+
+
+async def test_manual_repair_missing_and_same_size_corrupt_only(system,monkeypatch):
+    system.client.snapshot=snap()
+    a=await system.service.archive('illust',42)
+    v,=await versions(system)
+    folder=Path(v.storage_path)
+    original={p.name:p.read_bytes() for p in folder.glob('*.jpg')}
+    (folder/'1.jpg').unlink()
+    (folder/'2.jpg').write_bytes(b'x'*len(original['2.jpg']))
+    calls=[]
+    async def candidate(snapshot,asset,destination):
+        calls.append(asset.file_path)
+        destination.write_bytes(original[asset.file_path])
+    monkeypatch.setattr(system.materializer,'fetch_repair_candidate',candidate,raising=False)
+    r=await system.service.archive('illust',42,recheck=True,repair=True)
+    assert r.outcome=='repaired' and r.version_id==a.version_id and r.version_no==1
+    assert calls==['1.jpg','2.jpg'] and system.materializer.calls==1
+    assert all((folder/name).read_bytes()==data for name,data in original.items())
+    assert len(await versions(system))==1
+
+
+async def test_manual_repair_wrong_bytes_and_changed_remote_version(system,monkeypatch):
+    await system.service.archive('illust',42)
+    v,=await versions(system)
+    file=Path(v.storage_path,'1.jpg')
+    before=file.read_bytes()
+    corrupt=b'x'*len(before)
+    file.write_bytes(corrupt)
+    async def wrong(snapshot,asset,destination):
+        destination.write_bytes(b'y'*len(before))
+    monkeypatch.setattr(system.materializer,'fetch_repair_candidate',wrong,raising=False)
+    with pytest.raises(ArchiveStorageError,match='exactly'):
+        await system.service.archive('illust',42,recheck=True,repair=True)
+    assert file.read_bytes()==corrupt and len(await versions(system))==1
+    system.client.snapshot.version_token='b'*64
+    r=await system.service.archive('illust',42,recheck=True,repair=True)
+    assert r.outcome=='repair_version_changed' and file.read_bytes()==corrupt
+    assert not list(file.parent.glob('.repair-*'))
+
+
+async def test_novel_body_repair_and_hashless_missing_refused(system,monkeypatch):
+    system.client.snapshot=snap(WorkType.NOVEL)
+    await system.service.archive('novel',42)
+    v,=await versions(system)
+    path=Path(v.storage_path,'novel.txt')
+    path.unlink()
+    async def candidate(snapshot,asset,destination):
+        assert asset.file_type=='novel_txt'
+        destination.write_bytes(snapshot.text_content.encode())
+    monkeypatch.setattr(system.materializer,'fetch_repair_candidate',candidate,raising=False)
+    r=await system.service.archive('novel',42,recheck=True,repair=True)
+    assert r.outcome=='repaired' and path.read_text()=='body'
+    path.unlink()
+    async with system.sessions() as s:
+        f=(await s.scalars(select(WorkVersionFile).where(WorkVersionFile.file_type=='novel_txt'))).one()
+        f.file_hash=None
+        await s.commit()
+    with pytest.raises(ArchiveStorageError,match='SHA256'):
+        await system.service.archive('novel',42,recheck=True,repair=True)
+    assert not path.exists() and len(await versions(system))==1
+
+
+async def test_repair_lease_guard_failure_before_publication(system,monkeypatch):
+    from app.core.errors import PixivUnavailableError
+    await system.service.archive('illust',42)
+    v,=await versions(system)
+    path=Path(v.storage_path,'1.jpg')
+    data=path.read_bytes()
+    path.unlink()
+    async def candidate(snapshot,asset,destination):
+        destination.write_bytes(data)
+    monkeypatch.setattr(system.materializer,'fetch_repair_candidate',candidate,raising=False)
+    gates=[]
+    async def before(snapshot):
+        gates.append(True)
+        if len(gates)>1:raise PixivUnavailableError('lost at publish')
+    with pytest.raises(PixivUnavailableError,match='lost at publish'):
+        await system.service.archive('illust',42,recheck=True,repair=True,before_download=before)
+    assert not path.exists() and len(gates)==2 and len(await versions(system))==1
+    assert not list(path.parent.glob('.repair-*'))
