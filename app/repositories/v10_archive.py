@@ -225,5 +225,35 @@ class ArchiveRepository:
         await self.session.flush()
         return work, version
 
+    async def mark_validated(self, snapshot, *, expected_version):
+        """Refresh mutable evidence without changing immutable version rows."""
+        author_data = snapshot.metadata.get('user') or {}
+        author_id = await self.author(snapshot.author_id or 0, name=snapshot.author_name,
+                                      account=author_data.get('account'))
+        work = await self.get(snapshot.work_type, snapshot.pixiv_id, lock=True)
+        if work is None or work.current_version_no != expected_version or work.type != snapshot.work_type.value:
+            raise V10Conflict('Work changed during validation')
+        await self.current(work)
+        if work.author_id != author_id:
+            await self._adjust_count(work.author_id, work.type, -1)
+            await self._adjust_count(author_id, work.type, 1)
+            work.author_id = author_id
+        work.status = 'active'
+        work.status_reason = None
+        work.last_checked_at = now()
+        work.x_restrict = snapshot.x_restrict
+        work.is_ai = snapshot.is_ai
+        await self._series(work, snapshot)
+        await self.session.flush()
+
+    async def mark_status(self, kind, pixiv_id, *, expected_version, status, reason):
+        work = await self.get(kind, pixiv_id, lock=True)
+        if work is None or work.current_version_no != expected_version:
+            raise V10Conflict('Work changed during remote status check')
+        work.status = status
+        work.status_reason = reason[:1000]
+        work.last_checked_at = now()
+        await self.session.flush()
+
     async def chapters(self, series_id):
         return list((await self.session.scalars(select(SeriesMember).where(SeriesMember.series_id == series_id).order_by(SeriesMember.series_order.is_(None), SeriesMember.series_order, SeriesMember.pixiv_work_id))).all())

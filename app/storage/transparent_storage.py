@@ -175,6 +175,44 @@ class TransparentStorage:
                 return data
             return self._entry_read(asset, version, entry)
 
+    def available(self, assets: list[Asset]) -> bool:
+        """Cheap registration/presence check, NOT a checksum or pixel audit.
+
+        A legacy raw file may have no hash. Compressed-only storage must have
+        a matching manifest. Read one manifest under one version lock.
+        """
+        if not assets:
+            return False
+        try:
+            version, _ = self._paths(assets[0])
+            with self._locked(version, shared=True):
+                entries = self._manifest(version)['files']
+                for asset in assets:
+                    directory, raw = self._paths(asset)
+                    if directory != version:
+                        return False
+                    if raw.is_file() and raw.stat().st_size == asset.original_size:
+                        continue
+                    entry = entries.get(asset.file_path)
+                    if not entry or not asset.original_hash:
+                        return False
+                    expected = asset.file_path + '.jxl'
+                    stored = version / expected
+                    codec = 'jxl_png' if raw.suffix.lower() == '.png' else 'jxl_jpeg'
+                    if (not asset.eligible or entry['codec'] != codec
+                            or entry['original_hash'] != asset.original_hash.lower()
+                            or entry['original_size'] != asset.original_size
+                            or entry['stored_path'] != expected
+                            or stored.resolve() != stored or not stored.is_file()
+                            or not 0 < stored.stat().st_size == entry['stored_size'] <= MAX_IMAGE_BYTES
+                            or not isinstance(entry.get('stored_hash'), str)
+                            or len(entry['stored_hash']) != 64
+                            or (codec == 'jxl_png' and not isinstance(entry.get('png'), dict))):
+                        return False
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
     def verify(self, asset: Asset) -> bool:
         version, raw = self._paths(asset)
         try:

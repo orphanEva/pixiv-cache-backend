@@ -74,6 +74,7 @@ def test_png_compress_publish_and_retry(tmp_path):
     assert p.exists() and storage.verify(asset)
     assert storage.compress(asset, remove_original=True) == 'already_compressed'
     assert not p.exists()
+    assert storage.available([asset])
     assert pixel_hash(storage.read(asset), 'RGBA') == pixel_hash(original, 'RGBA')
     assert storage.verify(asset)
     manifest = json.loads((tmp_path/'storage_manifest.json').read_text())
@@ -82,6 +83,7 @@ def test_png_compress_publish_and_retry(tmp_path):
     assert storage.compress(asset, remove_original=True) == 'already_compressed'
     (tmp_path/'1.png.jxl').write_bytes(b'corrupted')
     assert not storage.verify(asset)
+    assert not storage.available([asset])
     with pytest.raises(ValueError):
         storage.read(asset)
 
