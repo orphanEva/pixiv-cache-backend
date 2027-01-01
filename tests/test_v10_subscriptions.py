@@ -11,7 +11,11 @@ async def test_discovery_one_time_and_defaults():
         async with async_sessionmaker(engine,expire_on_commit=False)() as session:
             r=SubscriptionRepository(session)
             a=await r.observe_author('1',reason='related_follow')
-            assert a.include_novel and not a.include_illust and a.related_discovery_state=='not_requested'
+            assert a.include_novel and a.include_illust and a.related_discovery_state=='not_requested'
+            # A user may still disable image syncing before direct follow.
+            a.include_illust=False
+            await session.flush()
+            assert not (await r.observe_author('1',reason='related_follow')).include_illust
             a=await r.observe_author('1',reason='direct_follow',main_follow=True)
             assert a.related_discovery_state=='pending' and not a.include_illust
             assert await r.complete_discovery(a.id)

@@ -23,6 +23,8 @@ class SubscriptionRepository:
         Existing settings are preserved. Legacy-unknown discovery state is not
         silently replayed: only a known non-follow -> follow transition can
         request discovery. A bookmarked-only author gets a disabled subscription.
+        New related-follow subscriptions include images and novels; dispatch must
+        still pass the separate disk/compression readiness policy.
         The caller is responsible for authenticating the main-account evidence.
         """
         if reason not in ('direct_follow','direct_bookmark','related_follow','related_bookmark') or (main_follow != (reason=='direct_follow')):
@@ -37,7 +39,7 @@ class SubscriptionRepository:
         existing = await self.author_subscription(aid, restrict, lock=True)
         state = 'pending' if main_follow and before not in ('direct_follow','legacy_unknown') else ('legacy_unknown' if main_follow and before=='legacy_unknown' else 'not_requested')
         # An author first discovered by direct follow has no earlier evidence.
-        values = dict(type='author',target_id=aid,restrict_mode=restrict,include_illust=reason in ('direct_follow','direct_bookmark'),include_novel=True,expand_series=False,enabled=reason!='related_bookmark',interval_seconds=86400,related_discovery_state=state,next_run_at=now())
+        values = dict(type='author',target_id=aid,restrict_mode=restrict,include_illust=reason in ('direct_follow','direct_bookmark','related_follow'),include_novel=True,expand_series=False,enabled=reason!='related_bookmark',interval_seconds=86400,related_discovery_state=state,next_run_at=now())
         if existing is None:
             await self.session.execute(upsert(self.session,SyncSubscription,values,['type','target_id','restrict_mode'],{}))
             existing = await self.author_subscription(aid,restrict,lock=True)
