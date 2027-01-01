@@ -83,6 +83,8 @@ class HistoryResponse(BaseModel):
 
 
 class DiscoveredWork(BaseModel):
+    # Positive primary-account visibility evidence, never inferred from missing fields.
+    public_confirmed: bool = False
     pixiv_id: int
     work_type: WorkType
     title: str | None = None

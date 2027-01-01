@@ -11,8 +11,23 @@ Copy `.env.v10.example` to `.env.v10` with mode 0600. Fill in the new MySQL
 database URL (e.g. `pixiv_archive_v2`), unused nonzero Redis DB URL, primary Pixiv
 ID and token, same-account cookie if using Web features, unique deployment ID
 and existing/new API key. URL-encode credentials. No live credentials should
-be committed. Keep both enable flags false. The source account is primary-only
-at this checkpoint; no auxiliary-account downloading yet.
+be committed. Keep both enable flags false. The primary account alone discovers subscriptions and decides negative/recheck
+status. Optional `V10_AUXILIARY_ACCOUNTS` JSON array accepts up to eight distinct
+account IDs and refresh tokens, e.g.
+```dotenv
+V10_AUXILIARY_ACCOUNTS=[{"user_id":"123","refresh_token":"token"},{"user_id":"456","refresh_token":"token2"}]
+V10_ARCHIVE_WORKERS=5
+```
+Each helper is archive-only, without a Web cookie. A fresh work must be explicitly
+confirmed public by primary discovery and independently confirmed public by the
+helper detail response. Unknown/private works, existing/version rechecks, animations,
+and novels with inline references use primary. Helper denials may be checked by
+primary, never interpreted as primary evidence or retried across other helpers.
+Helper auth failure defers the job and cools down only that helper. All clients
+share the same global Redis pacing/cooldown/challenge gate; adding accounts does
+not multiply the configured aggregate request rate. Do not configure duplicate
+credentials or use accounts to bypass service restrictions. The normal archive
+worker limit caps concurrent work, including primary and helpers.
 
 The deployment ID is a stable, non-secret identifier, generated once, e.g.
 `openssl rand -hex 16`. It must exactly match the contents of
@@ -75,7 +90,27 @@ are implemented. The old branch and default Compose are preserved.
 
 Real MySQL 8.0.22 + real Redis + actual cjxl/djxl round trips, Docker build,
 archive integrity audit, safe raw cleanup and crash recovery, disk exhaustion
-and live mount loss, periodic remote recheck/manual queue controls, complete
+and live mount loss, full-scale real remote recheck/manual queue integration (bounded work rechecks now implemented), complete
 library/frontend compatibility, and full regression. These are not completed
 by creating the entrypoint. No secondary author image rollout or automatic
 raw deletion is enabled in this checkpoint.
+
+## Recheck controls (checkpoint 9)
+- Automatic: while sync is enabled and resumed, up to five verified primary
+  work observations or active archives older than seven days are queued per
+  minute, with a one-hour reservation. Bounded scheduling, no direct remote
+  call from the scheduler. Inactive migrated author/series observations and
+  unknown-author rows are displayed but not automatically dispatched.
+- `GET /api/resources?limit=100&offset=0` (authenticated): non-recovered
+  observations, all scopes, with pagination. No credentials returned.
+- `POST /api/resources/requeue?limit=100` (authenticated): a single bounded
+  page of eligible primary work observations; optionally pass
+  `after_kind` and `after_id` from `next_cursor` to continue. Stop on paused,
+  busy, or full and retry from the last accepted cursor. A running duplicate
+  is reported as duplicate, not forcibly interrupted. Pending/delayed duplicate
+  normal tasks are upgraded to recheck. Manual remote cooldown bypass never
+  increases spaced failure counts prematurely, never skips global pacing,
+  and does not override local repair cooldown.
+- Only verified primary work status can change remote access. Local repair,
+  auxiliary/old account, author and series observations remain for inspection.
+  No server-side forced requeue of those categories yet, no deletion.

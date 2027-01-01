@@ -98,7 +98,7 @@ class PixivRateLimiter:
     def __init__(self, redis_client=None, *, credential: str | None = None,
                  interval_seconds: float | None = None,
                  cooldown_seconds: float | None = None, account_id: str | None = None,
-                 auth_cooldown_seconds: float | None = None, settings=None) -> None:
+                 auth_cooldown_seconds: float | None = None, settings=None, shared_identity=None) -> None:
         settings = settings if settings is not None else get_settings()
         self.redis = redis_client
         self.interval = max(0.0, float(interval_seconds if interval_seconds is not None
@@ -124,7 +124,7 @@ class PixivRateLimiter:
             if not re.fullmatch(r'[1-9][0-9]*', account_id):
                 raise ValueError('Invalid account ID')
             # Same Redis hash slot as the original primary request bucket.
-            primary = (settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous').strip()
+            primary = (shared_identity or settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous').strip()
             primary_digest = hashlib.sha256(primary.encode('utf-8')).hexdigest()
             self.global_key = f'{prefix}:{{{primary_digest}}}'
             self.key = self.global_key + ':account:' + account_id

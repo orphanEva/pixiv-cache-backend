@@ -18,7 +18,17 @@ PAUSE_KEY = 'pixiv:v10:{sync}:paused'
 ENQUEUE = '''
 if redis.call('GET',KEYS[8])~='0' then return 'paused' end
 local id=ARGV[1]
-if redis.call('HEXISTS',KEYS[3],id)==1 then return 'duplicate' end
+if redis.call('HEXISTS',KEYS[3],id)==1 then
+  local incoming=cjson.decode(ARGV[3])
+  if incoming.recheck and not redis.call('ZSCORE',KEYS[4],id) then
+    local existing=cjson.decode(redis.call('HGET',KEYS[12],id))
+    existing.recheck=true
+    existing.manual_recheck=existing.manual_recheck or incoming.manual_recheck or false
+    existing.public_confirmed=false
+    redis.call('HSET',KEYS[12],id,cjson.encode(existing))
+  end
+  return 'duplicate'
+end
 if redis.call('HLEN',KEYS[3])>=tonumber(ARGV[2]) then return 'full' end
 redis.call('HSET',KEYS[12],id,ARGV[3])
 redis.call('HSET',KEYS[3],id,'1')
@@ -66,6 +76,9 @@ class ArchiveClaim:
     author_id: str
     work_type: str
     attempts: int = 0
+    public_confirmed: bool = False
+    recheck: bool = False
+    manual_recheck: bool = False
 
 
 class ArchiveDispatchQueue:
@@ -76,12 +89,14 @@ class ArchiveDispatchQueue:
         prefix = 'pixiv:v10:{sync}:archive:'
         self.keys = [prefix + k for k in ('ready','reserved_lane','active','running','seq','tokens','streak')] + [PAUSE_KEY, prefix+'delayed', prefix+'attempts', prefix+'failed', prefix+'payload']
 
-    async def enqueue(self, *, account_id, work_type, pixiv_id, author_id):
+    async def enqueue(self, *, account_id, work_type, pixiv_id, author_id, public_confirmed=False, recheck=False, manual_recheck=False):
+        if type(public_confirmed) is not bool or type(recheck) is not bool or type(manual_recheck) is not bool or (manual_recheck and not recheck):
+            raise ValueError("Invalid archive routing flags")
         account, wid, aid = map(positive_id, (account_id, pixiv_id, author_id))
         kind = namespace(work_type)
         typ = getattr(work_type, 'value', work_type)
         key = f'{account}:{kind}:{wid}'
-        payload = json.dumps(dict(account_id=account, kind=kind, pixiv_id=int(wid), author_id=aid, work_type=typ), separators=(',', ':'))
+        payload = json.dumps(dict(account_id=account, kind=kind, pixiv_id=wid, author_id=aid, work_type=typ, public_confirmed=public_confirmed, recheck=recheck, manual_recheck=manual_recheck), separators=(',', ':'))
         return decode(await self.redis.eval(ENQUEUE, len(self.keys), *self.keys, key, self.max_pending, payload))
 
     async def claim(self):
@@ -89,7 +104,9 @@ class ArchiveDispatchQueue:
         if not row:
             return None
         key, token, payload, attempts = map(decode, row)
-        return ArchiveClaim(key, token, **json.loads(payload), attempts=int(attempts))
+        data=json.loads(payload)
+        data["pixiv_id"]=int(data["pixiv_id"])
+        return ArchiveClaim(key, token, **data, attempts=int(attempts))
 
     async def renew(self, claim):
         return bool(await self.redis.eval(RENEW, len(self.keys), *self.keys, claim.key, claim.token, self.lease_ms))

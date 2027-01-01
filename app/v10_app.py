@@ -61,6 +61,19 @@ def create_app(runtime,*,api_key,start_workers=True,verify_dependencies=None,clo
         try:return {'paused':await runtime.set_sync_paused(False)}
         except (ArchiveStorageError,ValueError) as exc:raise HTTPException(409,str(exc)) from exc
 
+    @ops.get('/api/resources')
+    async def resources(limit:int=Query(100,ge=1,le=500),offset:int=Query(0,ge=0,le=100000)):
+        items=await runtime.rechecks.list(limit,offset)
+        return {'items':items,'next_offset':offset+len(items) if len(items)==limit else None}
+
+    @ops.post('/api/resources/requeue')
+    async def requeue(limit:int=Query(100,ge=1,le=100),after_kind:str|None=None,after_id:str|None=None):
+        if not runtime.allow_sync:raise HTTPException(409,'Sync rollout is not enabled')
+        try:
+            runtime.mount.check()
+            return await runtime.rechecks.dispatch(manual=True,limit=limit,after_kind=after_kind,after_id=after_id)
+        except (ValueError,ArchiveStorageError) as exc:raise HTTPException(409,str(exc)) from exc
+
     @ops.get('/api/compression/status')
     async def compression_status():return await runtime.compression.queue.status()
 

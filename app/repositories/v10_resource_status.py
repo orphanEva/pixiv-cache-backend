@@ -28,6 +28,11 @@ class ResourceLedger:
             row=await s.get(ResourceStatus,self._key(claim,local))
             return row is not None and row.status!='recovered' and row.next_check_at is not None and row.next_check_at>now()
 
+    async def unresolved(self,claim):
+        async with self.sessions() as s:
+            row=await s.get(ResourceStatus,self._key(claim,False))
+            return row is not None and row.status!='recovered'
+
     async def failure(self,claim,*,status,error_type,local,guard):
         allowed=('local_repair_required','archive_failed','retry_exhausted') if local else ('suspected_missing','restricted')
         if status not in allowed:raise ValueError('Invalid failure scope/status')
@@ -49,7 +54,8 @@ class ResourceLedger:
                 row.last_counted_at=None
             # Replaying a terminal observation before its cooldown is due does
             # not count as a new independent failure.
-            if row.last_counted_at is None or row.next_check_at is None or row.next_check_at<=at:
+            previous_interval=self.long if local else self.first if row.missing_count<=1 else self.second if row.missing_count==2 else self.long
+            if row.last_counted_at is None or row.last_counted_at+timedelta(seconds=previous_interval)<=at:
                 row.failure_count+=1
                 if status=='suspected_missing':row.missing_count+=1
                 row.last_counted_at=at

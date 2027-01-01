@@ -204,3 +204,97 @@ def test_mount_identity(tmp_path):
     root.rename(tmp_path/'old')
     root.mkdir()
     with pytest.raises(ArchiveStorageError):guard.check()
+
+async def test_auxiliary_public_routing_and_primary_fallback(system):
+    from app.services.v10_auxiliary import AuxiliaryArchivePool
+    from app.services.v10_archive import ArchiveService
+    from app.core.errors import PrimaryArchiveRequired, PixivAuthenticationError
+    s=system
+    w=s.r.archive_worker
+    helpers=[]
+    for aid in range(11,15):
+        helper=RuntimeClient()
+        helper.public_only=True
+        helper.snapshot=snap()
+        async def identity(aid=aid):return aid
+        helper.get_authenticated_user_id=identity
+        archive=ArchiveService(s.sessions,s.redis,helper,RuntimeMaterializer(s.root),w.archive.storage,s.r.compression,primary=False)
+        helpers.append((aid,archive))
+    w.auxiliary=AuxiliaryArchivePool(helpers)
+    await s.r.set_sync_paused(False)
+    async def add(wid,public=True,recheck=False):
+        return await s.aq.enqueue(account_id=10,work_type='illust',pixiv_id=wid,author_id=1,public_confirmed=public,recheck=recheck)
+    for wid in range(42,46):
+        assert await add(wid)=='queued'
+        assert (await s.r.archive_tick()).outcome=='archived'
+    assert [a.client.calls for _,a in helpers]==[1,1,1,1]
+    assert s.client.calls==0
+    assert await add(42)=='queued'
+    assert (await s.r.archive_tick()).outcome=='already_archived'
+    assert s.client.calls==0
+    assert await add(46,public=False)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    assert s.client.calls==1
+    helpers[0][1].client.error=PrimaryArchiveRequired('not public')
+    assert await add(47)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    assert s.client.calls==2
+    helpers[1][1].client.error=PixivAuthenticationError('bad token')
+    assert await add(48)=='queued'
+    assert (await s.r.archive_tick()).reason=='auxiliary_authentication_unavailable'
+    assert not await s.r.control.paused()
+    assert w.auxiliary.status()['auth_cooldown']==1
+    assert await add(42,recheck=True)=='queued'
+    assert (await s.r.archive_tick()).outcome=='unchanged'
+    assert s.client.calls==3
+    async with s.sessions() as db:
+        assert not (await db.scalars(select(ResourceStatus))).all()
+
+async def test_recheck_scheduler_and_manual_cooldown(system):
+    from app.models.v10 import Work
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    async with s.sessions() as db:
+        await db.execute(update(Work).values(last_checked_at=now()-timedelta(days=8)))
+        await db.commit()
+    result=await s.r.rechecks.dispatch()
+    assert result['queued']==1
+    s.client.error=PixivNotFoundError('test')
+    assert (await s.r.archive_tick()).outcome=='recorded_failure'
+    assert s.client.calls==2
+    assert (await s.r.rechecks.dispatch())['queued']==0
+    assert (await s.r.rechecks.dispatch(manual=True))['queued']==1
+    assert (await s.r.archive_tick()).outcome=='recorded_failure'
+    async with s.sessions() as db:
+        row=(await db.scalars(select(ResourceStatus))).one()
+        assert row.missing_count==1 # manual retry cannot inflate spaced failures
+    s.client.error=None
+    assert (await s.r.rechecks.dispatch(manual=True))['queued']==1
+    assert (await s.r.archive_tick()).outcome=='unchanged'
+    async with s.sessions() as db:
+        row=(await db.scalars(select(ResourceStatus))).one()
+        assert row.status=='recovered'
+    assert (await s.r.rechecks.dispatch(manual=True))['queued']==0
+
+async def test_pending_queue_recheck_upgrade(system):
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    assert await s.aq.enqueue(account_id=10,work_type='illust',pixiv_id=42,author_id=1,recheck=True,manual_recheck=True)=='duplicate'
+    job=await s.aq.claim()
+    assert job.recheck and job.manual_recheck and job.pixiv_id==42
+    assert await s.aq.finish(job)
+
+def test_auxiliary_pool_parallel_slots():
+    from app.services.v10_auxiliary import AuxiliaryArchivePool
+    from types import SimpleNamespace
+    pool=AuxiliaryArchivePool((i,SimpleNamespace(primary=False,client=SimpleNamespace(public_only=True))) for i in range(11,15))
+    slots=[pool.acquire() for _ in range(4)]
+    assert {s.account_id for s in slots}=={'11','12','13','14'}
+    assert pool.acquire() is None
+    pool.release(slots[0],auth_failed=True)
+    assert pool.acquire() is None
+    pool.release(slots[1])
+    assert pool.acquire() is slots[1]

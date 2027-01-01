@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from app.core.errors import (ArchiveStorageError,PixivAuthError,PixivAuthenticationError,
     PixivAuthenticationUnavailableError,PixivNotFoundError,PixivRestrictedError,
-    PixivUnavailableError,is_retryable_archive_error)
+    PixivUnavailableError,PrimaryArchiveRequired,is_retryable_archive_error)
 from app.models.v10 import Author
 from app.queues.v10_archive_dispatch import SyncControl,positive_id
 from app.repositories.v10_archive import ArchiveRepository,V10Conflict
@@ -27,7 +27,7 @@ class WorkerResult:
 
 class ArchiveWorker:
     def __init__(self,sessions,queue,archive,*,client,main_account_id,mount,disk_policy,ledger=None,
-                 max_attempts=4,delay_ms=60_000):
+                 max_attempts=4,delay_ms=60_000,auxiliary=None):
         if not 1<=max_attempts<=10 or not 1<=delay_ms<=3_600_000:
             raise ValueError('Invalid worker retry settings')
         if getattr(client,'public_only',False) or not archive.primary or archive.client is not client:
@@ -40,6 +40,7 @@ class ArchiveWorker:
         self.control=SyncControl(queue.redis)
         self.ledger=ledger or ResourceLedger(sessions)
         self.max_attempts,self.delay_ms=max_attempts,delay_ms
+        self.auxiliary=auxiliary
 
     async def _load(self,claim):
         async with self.sessions() as s:
@@ -92,35 +93,69 @@ class ArchiveWorker:
             work,discovery=await self._load(claim)
             # A local complete archive is allowed even when image downloads are
             # gated. It never needs auth or remote requests for compression handoff.
-            recheck=bool(work and work.status!='active')
+            recheck=bool(claim.recheck or (work and work.status!='active'))
             if await self.ledger.cooldown(claim,local=True):
                 return WorkerResult('cooldown' if await self.queue.finish(claim) else 'lease_lost')
             if work is None or recheck:
-                if await self.ledger.cooldown(claim):
+                if not claim.manual_recheck and await self.ledger.cooldown(claim):
                     return WorkerResult('cooldown' if await self.queue.finish(claim) else 'lease_lost')
                 await self._admit(work.type if work else claim.work_type,discovery)
-                if positive_id(await self.client.get_authenticated_user_id())!=self.account:
-                    raise PixivAuthenticationError('Primary account mismatch')
+            active_client=self.client
+            active_account=self.account
             async def before_download(snapshot):
                 # Metadata may change between discovery and consumption. Never
                 # trust a stale category or creator to bypass the disk gate.
                 await guard()
+                if active_client is not self.client and (snapshot.work_type.value=='ugoira' or snapshot.novel_text_version_token is not None):
+                    raise PrimaryArchiveRequired('Complex work requires primary archive')
                 if positive_id(snapshot.author_id)!=(work.author_id if work else claim.author_id):
                     raise V10Conflict('Creator changed since discovery')
-                if positive_id(await self.client.get_authenticated_user_id())!=self.account:
-                    raise PixivAuthenticationError('Primary account mismatch')
+                if positive_id(await active_client.get_authenticated_user_id())!=active_account:
+                    raise PixivAuthenticationError('Archive account mismatch')
                 _,live_source=await self._load(claim)
                 await self._admit(snapshot.work_type.value,live_source)
             await guard()
             if await self.control.paused():return await defer('paused')
-            result=await self.archive.archive(claim.kind,claim.pixiv_id,recheck=recheck,before_download=before_download)
+            # Only a fresh, explicitly public work observed by primary can use
+            # helpers. Existing work, unknown visibility and all rechecks use primary.
+            slot=None
+            used_primary=True
+            if (self.auxiliary and work is None and not recheck and claim.public_confirmed
+                    and claim.work_type in ('illust','manga','novel')
+                    and not await self.ledger.unresolved(claim)):
+                slot=self.auxiliary.acquire()
+            if slot:
+                active_client,active_account=slot.archive.client,slot.account_id
+                auth_failed=False
+                try:
+                    if positive_id(await active_client.get_authenticated_user_id())!=active_account:
+                        raise PixivAuthenticationError('Auxiliary account mismatch')
+                    result=await slot.archive.archive(claim.kind,claim.pixiv_id,recheck=False,before_download=before_download)
+                    used_primary=False
+                except (PixivAuthError,PixivAuthenticationUnavailableError):
+                    auth_failed=True
+                    return await defer('auxiliary_authentication_unavailable')
+                except (PrimaryArchiveRequired,PixivNotFoundError,PixivRestrictedError):
+                    # No permission conclusion or rotating through other helpers.
+                    # Primary alone can verify access for this work.
+                    result=None
+                finally:
+                    self.auxiliary.release(slot,auth_failed=auth_failed)
+            else:
+                result=None
+            if result is None:
+                active_client,active_account=self.client,self.account
+                if work is None or recheck:
+                    if positive_id(await active_client.get_authenticated_user_id())!=active_account:
+                        raise PixivAuthenticationError('Primary account mismatch')
+                result=await self.archive.archive(claim.kind,claim.pixiv_id,recheck=recheck,before_download=before_download)
             if result.outcome=='needs_repair':
                 return await terminal('local_repair_required','MissingRegisteredFile',local=True)
             if result.outcome=='inline_images_deferred':
                 return await terminal('local_repair_required','InlineImagesDeferred',local=True)
             if result.outcome not in ('already_archived','archived','updated','unchanged'):
                 return await terminal('archive_failed','UnexpectedArchiveOutcome',local=True)
-            await self.ledger.recovered(claim,remote=result.outcome!='already_archived',guard=guard)
+            await self.ledger.recovered(claim,remote=used_primary and result.outcome!='already_archived',guard=guard)
             return WorkerResult(result.outcome if await self.queue.finish(claim) else 'lease_lost')
         except Deferred as exc:
             return await defer(str(exc))

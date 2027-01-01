@@ -319,7 +319,7 @@ class SyncService:
                     continue
             await self._guard(lease)
             result = await self.queue.enqueue(account_id=self.account, work_type=item.work_type,
-                                              pixiv_id=item.pixiv_id, author_id=aid)
+                                              pixiv_id=item.pixiv_id, author_id=aid, public_confirmed=item.public_confirmed)
             if result not in ('queued','duplicate'):
                 deferred = result
                 break

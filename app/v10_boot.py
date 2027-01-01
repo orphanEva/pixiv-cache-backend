@@ -56,6 +56,19 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
     materializer=storage_factory(settings=legacy,rate_limiter=limiter,mount_guard=mount)
     http=materializer.create_http_client()
     materializer.shared_http_client=http
+    auxiliary=[]
+    auxiliary_http=[]
+    for profile in settings.auxiliary_accounts:
+        helper_limiter=PixivRateLimiter(client_redis,account_id=profile.user_id,
+            shared_identity='v10-primary:'+settings.main_account_id,interval_seconds=settings.request_interval_seconds,
+            settings=legacy)
+        helper=client_factory(rate_limiter=helper_limiter,refresh_token=profile.refresh_token.get_secret_value(),
+            cookie='',expected_user_id=profile.user_id,public_only=True,settings=legacy)
+        helper_materializer=storage_factory(settings=legacy,rate_limiter=helper_limiter,mount_guard=mount)
+        helper_http=helper_materializer.create_http_client()
+        helper_materializer.shared_http_client=helper_http
+        auxiliary.append((profile.user_id,helper,helper_materializer))
+        auxiliary_http.append(helper_http)
     db=make_url(settings.database_url.get_secret_value())
     dbid=hashlib.sha256(f'{db.host}:{db.port or 3306}/{db.database}'.encode()).hexdigest()
     runtime=assemble_runtime(sessions=sessions,redis=client_redis,client=client,materializer=materializer,
@@ -65,7 +78,7 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
         codec=JxlCodec(threads=settings.codec_threads),allow_sync=settings.enable_sync,
         allow_compression=settings.enable_compression,archive_workers=settings.archive_workers,
         compression_workers=settings.compression_workers,archive_capacity=settings.archive_capacity,
-        compression_capacity=settings.compression_capacity)
+        compression_capacity=settings.compression_capacity,auxiliary_clients=auxiliary)
     async def verify():
         await verify_queue(client_redis)
     async def close():
@@ -74,6 +87,9 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
             stack.push_async_callback(client_redis.aclose)
             stack.push_async_callback(http.aclose)
             stack.callback(client.api.requests.close)
+            for (_,helper,_),helper_http in zip(auxiliary,auxiliary_http):
+                stack.push_async_callback(helper_http.aclose)
+                stack.callback(helper.api.requests.close)
     app=create_app(runtime,api_key=settings.api_key.get_secret_value(),
                    verify_dependencies=verify,close_dependencies=close)
     app.state.runtime=runtime

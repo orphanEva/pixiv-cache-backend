@@ -86,12 +86,17 @@ async def test_boot_isolated(volume,monkeypatch,dirty):
     if dirty:await queue.set('legacy:job','keep')
     checked=[]
     async def check(r):checked.append(r)
-    app=build_app(config(storage_root=volume,mount_point=volume),
+    app=build_app(config(storage_root=volume,mount_point=volume,auxiliary_accounts=[
+            {'user_id':str(i),'refresh_token':f'helper-token-{i}'} for i in range(11,15)]),
         engine_factory=lambda *a,**k:engine,redis_factory=lambda *a,**k:queue,verify_queue=check)
     runtime=app.state.runtime
     client=runtime.archive_worker.client
     assert client.rate_limiter is client.web.rate_limiter is runtime.archive_worker.archive.materializer.rate_limiter
     assert client.rate_limiter.key.startswith('pixiv:v10:rate:')
+    slots=runtime.archive_worker.auxiliary.slots
+    assert len(slots)==4
+    assert all(x.archive.client.rate_limiter.global_key==client.rate_limiter.global_key for x in slots)
+    assert len({x.archive.client.rate_limiter.auth_key() for x in slots})==4
     async def no_remote(*a,**k):raise AssertionError('Unexpected remote call')
     monkeypatch.setattr(client,'get_authenticated_user_id',no_remote)
     if dirty:

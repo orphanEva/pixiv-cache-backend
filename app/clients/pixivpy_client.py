@@ -901,6 +901,8 @@ class PixivPyClient(PixivClient):
             author_id = int(author) if not isinstance(author, bool) and str(author).isdigit() and int(author) > 0 else None
             items.append(
                 DiscoveredWork(
+                    public_confirmed=(not self.public_only and type(raw.get("restrict")) is int
+                                      and raw["restrict"] == 0 and raw.get("visible") is True),
                     author_id=author_id,
                     title=str(raw.get("title") or "")[:255] or None,
                     author_name=(str(user.get("name") or "")[:128] or None) if isinstance(user, dict) else None,

@@ -4,11 +4,17 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import re
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, ConfigDict, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
 from app.core.v10_disk_policy import DiskAdmissionPolicy, GIB
+
+
+class AuxiliaryAccount(BaseModel):
+    model_config = ConfigDict(extra='forbid',hide_input_in_errors=True)
+    user_id: str = Field(pattern=r'^[1-9][0-9]{0,31}$')
+    refresh_token: SecretStr
 
 
 class V10Settings(BaseSettings):
@@ -21,6 +27,7 @@ class V10Settings(BaseSettings):
     main_account_id: str = Field(pattern=r'^[1-9][0-9]{0,31}$')
     refresh_token: SecretStr
     cookie: SecretStr = SecretStr('')
+    auxiliary_accounts: list[AuxiliaryAccount] = Field(default_factory=list,max_length=8)
     storage_root: Path = Path('/data/pixiv')
     mount_point: Path = Path('/data')
     enable_sync: bool = False
@@ -61,6 +68,14 @@ class V10Settings(BaseSettings):
             raise ValueError('API key must have at least 32 characters')
         if not self.refresh_token.get_secret_value().strip() or self.refresh_token.get_secret_value().startswith('REPLACE_'):
             raise ValueError('Main account refresh token is required')
+        ids={self.main_account_id}
+        tokens={self.refresh_token.get_secret_value().strip()}
+        for account in self.auxiliary_accounts:
+            token=account.refresh_token.get_secret_value().strip()
+            if account.user_id in ids or not token or token.startswith('REPLACE_') or token in tokens:
+                raise ValueError('Auxiliary accounts must have distinct IDs and refresh tokens')
+            ids.add(account.user_id)
+            tokens.add(token)
         if '\r' in self.cookie.get_secret_value() or '\n' in self.cookie.get_secret_value():
             raise ValueError('Invalid cookie newline')
         if (not self.storage_root.is_absolute() or not self.mount_point.is_absolute()

@@ -26,6 +26,8 @@ from app.services.v10_sync import SyncService
 from app.storage.transparent_storage import TransparentStorage
 from app.storage.v10_avatar import AvatarStorage
 from app.workers.v10_archive_worker import ArchiveWorker
+from app.services.v10_auxiliary import AuxiliaryArchivePool
+from app.services.v10_recheck import RecheckService
 
 logger=logging.getLogger(__name__)
 BINDING_KEY='pixiv:v10:runtime:binding'
@@ -58,6 +60,8 @@ class V10Runtime:
         self.deployment_id=deployment_id
         self.sync,self.archive_worker,self.compression,self.profiles,self.library=sync,archive_worker,compression,profiles,library
         self.control=SyncControl(redis)
+        self.rechecks=RecheckService(sessions,redis,archive_worker.queue,self.account_id)
+        self.next_recheck_tick=0
         self.allow_compression=allow_compression
         self.allow_sync=allow_sync
         self.database_identity=database_identity
@@ -130,6 +134,12 @@ class V10Runtime:
                 # cursor untouched and continue other subscriptions.
                 logger.warning('v10_sync_step_failed',extra={'subscription_id':sid,'error_type':type(exc).__name__})
         return len(ids)
+
+    async def recheck_tick(self):
+        self._ready()
+        if not self.allow_sync or await self.control.paused() or time.monotonic()<self.next_recheck_tick:return None
+        self.next_recheck_tick=time.monotonic()+60
+        return await self.rechecks.dispatch()
 
     async def archive_tick(self):
         self._ready()
@@ -213,7 +223,7 @@ class V10Runtime:
         if self.tasks:raise RuntimeError('V10 runtime already running')
         if not self.initialized:await self.initialize()
         self.stop_event.clear()
-        workers=[('sync',self.sync_tick),('profile_backfill',self.profile_backfill_tick),
+        workers=[('sync',self.sync_tick),('recheck',self.recheck_tick),('profile_backfill',self.profile_backfill_tick),
                  ('compression_backfill',self.compression_backfill_tick)]
         workers.extend((f'archive_{i}',self.archive_tick) for i in range(self.archive_workers))
         workers.extend((f'compression_{i}',self.compression_tick) for i in range(self.compression_workers))
@@ -232,6 +242,7 @@ class V10Runtime:
         except ArchiveStorageError:mounted=False
         return {'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
                 'archive_queue':await self.archive_worker.queue.status(),'compression_queue':await self.compression.queue.status(),
+                'auxiliary_accounts':self.archive_worker.auxiliary.status() if self.archive_worker.auxiliary else {'configured':0,'busy':0,'auth_cooldown':0},
                 'sync_rollout_enabled':self.allow_sync,'compression_rollout_enabled':self.allow_compression,'workers_running':len([t for t in self.tasks if not t.done()])}
 
 
@@ -239,7 +250,7 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
                      main_account_id,deployment_id,avatar_http_client=None,codec=None,disk_policy=None,
                      allow_compression=False,archive_workers=1,compression_workers=2,
                      archive_capacity=10000,compression_capacity=3000,poll_seconds=1,
-                     volume_id=None,allow_sync=True,database_identity=None,require_empty_redis=False):
+                     volume_id=None,allow_sync=True,database_identity=None,require_empty_redis=False,auxiliary_clients=()):
     mount=ArchiveMount.verify(storage_root,mount_point,volume_id)
     if Path(materializer.root).resolve()!=mount.root:
         raise ValueError('Materializer root differs from guarded archive')
@@ -266,7 +277,13 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
     profiles=AuthorProfileService(sessions,redis,client,AvatarStorage(mount.root,avatar_http_client,mount_guard=mount),
                                   main_account_id=main_account_id,disk_policy=disk) if avatar_http_client is not None else None
     sync=SyncService(sessions,redis,client,aq,main_account_id=main_account_id,archive_root=mount.root,disk_policy=disk,profiles=profiles)
-    worker=ArchiveWorker(sessions,aq,archive,client=client,main_account_id=main_account_id,mount=mount,disk_policy=disk)
+    auxiliary_services=[]
+    for aid,helper,helper_materializer in auxiliary_clients:
+        if positive_id(aid)==positive_id(main_account_id) or Path(helper_materializer.root).resolve()!=mount.root:
+            raise ValueError('Invalid auxiliary archive identity or root')
+        auxiliary_services.append((aid,ArchiveService(sessions,redis,helper,helper_materializer,storage,compression,primary=False)))
+    pool=AuxiliaryArchivePool(auxiliary_services)
+    worker=ArchiveWorker(sessions,aq,archive,client=client,main_account_id=main_account_id,mount=mount,disk_policy=disk,auxiliary=pool)
     library=LibraryService(sessions,storage,DecodedCache())
     return V10Runtime(sessions=sessions,redis=redis,mount=mount,account_id=main_account_id,deployment_id=deployment_id,
                       sync=sync,archive_worker=worker,compression=compression,profiles=profiles,library=library,
