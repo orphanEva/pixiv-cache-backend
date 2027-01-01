@@ -1,0 +1,142 @@
+"""V10 local-only read service. Access is checked on every media request,
+including cache hits; no Pixiv calls, writes to the DB, or queued refreshes.
+"""
+from __future__ import annotations
+import asyncio
+from collections import OrderedDict
+import mimetypes
+from pathlib import Path
+import time
+from app.core.security import cache_read_allowed
+from app.repositories.v10_library import LibraryRepository
+from app.storage.transparent_storage import Asset, TransparentStorage
+
+
+class MediaDenied(PermissionError): pass
+
+
+class DecodedCache:
+    def __init__(self,max_bytes=512*1024**2,ttl=300,concurrency=4):
+        if max_bytes<0 or ttl<=0 or concurrency<=0:raise ValueError('Invalid decode limits')
+        self.max_bytes=max_bytes;self.ttl=ttl;self.entries=OrderedDict();self.bytes=0
+        self.slots=asyncio.Semaphore(concurrency)
+        self.inflight={}
+
+    def _get(self,key):
+        now=time.monotonic()
+        for stale in [k for k,(expires,_) in self.entries.items() if expires<=now]:
+            self.bytes-=len(self.entries.pop(stale)[1])
+        entry=self.entries.pop(key,None)
+        if entry is None:return None
+        expires,data=entry
+        if expires<=time.monotonic():self.bytes-=len(data);return None
+        self.entries[key]=entry
+        return data
+
+    def _put(self,key,data):
+        if len(data)>self.max_bytes:return
+        old=self.entries.pop(key,None)
+        if old:self.bytes-=len(old[1])
+        while self.entries and self.bytes+len(data)>self.max_bytes:
+            _,(_,evicted)=self.entries.popitem(last=False);self.bytes-=len(evicted)
+        self.entries[key]=(time.monotonic()+self.ttl,data);self.bytes+=len(data)
+
+    async def read(self,key,loader):
+        existing=self._get(key)
+        if existing is not None:return existing
+        task=self.inflight.get(key)
+        if task is None:
+            async def run():
+                try:
+                    async with self.slots:
+                        data=await asyncio.to_thread(loader)
+                        self._put(key,data)
+                        return data
+                finally:
+                    self.inflight.pop(key,None)
+            task=asyncio.create_task(run()); self.inflight[key]=task
+            # If every waiter disconnects, retrieve a potential exception.
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        return await asyncio.shield(task)
+
+
+class LibraryService:
+    def __init__(self,session_factory,storage:TransparentStorage,cache:DecodedCache):
+        self.session_factory=session_factory;self.storage=storage;self.cache=cache
+
+    @staticmethod
+    def _summary(work,name):
+        return dict(id=work.id,pixiv_id=work.pixiv_id,kind=work.work_kind,type=work.type,title=work.title,caption=work.caption,author_id=work.author_id,author_name=name,status=work.status,accessible=cache_read_allowed(work.status),page_count=work.page_count,current_version=work.current_version_no,created_at=work.created_at,remote_created_at=work.remote_create_at)
+
+    @staticmethod
+    def _file(work,version,file):
+        return dict(id=file.id,page_index=file.page_index,file_type=file.file_type,filename=Path(file.file_path).name,size_bytes=file.file_size,sha256=file.file_hash,download_url=f'/media/{work.work_kind}/{work.pixiv_id}/versions/{version.version_num}/{file.id}')
+
+    async def works(self,**filters):
+        async with self.session_factory() as s:
+            rows=await LibraryRepository(s).works(**filters)
+            return [self._summary(w,name) for w,name,_ in rows]
+
+    async def series(self,**filters):
+        async with self.session_factory() as s:
+            rows=await LibraryRepository(s).series(**filters)
+            return [dict(id=a.id,pixiv_id=a.pixiv_id,type=a.type,title=a.title,caption=a.caption,author_id=a.author_id,author_name=name,published_total=a.published_total,is_completed=a.is_completed) for a,name in rows]
+
+    async def series_detail(self,kind,pixiv_id):
+        async with self.session_factory() as s:
+            result=await LibraryRepository(s).series_detail(kind,pixiv_id)
+            if result is None:return None
+            (series,name),chapters=result
+            return dict(id=series.id,pixiv_id=series.pixiv_id,type=series.type,title=series.title,caption=series.caption,author_id=series.author_id,author_name=name,published_total=series.published_total,is_completed=series.is_completed,chapters=[dict(pixiv_id=m.pixiv_work_id,work_id=m.work_id,order=m.series_order,status=m.status,title=title,accessible=cache_read_allowed(status) if status else False,kind=kind) for m,title,status,kind in chapters])
+
+    async def authors(self,**filters):
+        async with self.session_factory() as s:
+            authors=await LibraryRepository(s).authors(**filters)
+            return [dict(id=a.id,name=a.name,account=a.account,description=a.description,discovery_type=a.discovery_type,counts={k:getattr(a,f'local_{k}_count') for k in ('novel','illust','manga','ugoira','novel_series','manga_series')}) for a in authors]
+
+    async def detail(self,kind,pixiv_id,*,version_no=None):
+        async with self.session_factory() as s:
+            repo=LibraryRepository(s); row=await repo.detail(kind,pixiv_id,version_no=version_no)
+            if row is None:return None
+            work,name,version=row
+            result=self._summary(work,name)
+            result.update(version=version.version_num,title=version.title,caption=version.caption,tags=version.tags_snapshot or [],files=[])
+            if result['accessible']:
+                result['files']=[self._file(work,version,f) for f in await repo.assets(version.id)]
+            return result
+
+    async def history(self,kind,pixiv_id,**filters):
+        async with self.session_factory() as s:
+            repo=LibraryRepository(s);row=await repo.detail(kind,pixiv_id)
+            if row is None:return None
+            if not cache_read_allowed(row[0].status):raise MediaDenied('Resource is not currently accessible')
+            return [dict(version=v.version_num,title=v.title,caption=v.caption,archived_at=v.archived_at,version_token=v.version_token) for v in await repo.history(kind,pixiv_id,**filters)]
+
+    async def media(self,kind,pixiv_id,version_no,file_id):
+        async with self.session_factory() as s:
+            row=await LibraryRepository(s).registered_media(kind,pixiv_id,version_no,file_id)
+            if row is None:raise FileNotFoundError('No such registered media')
+            w,v,f=row
+            if not cache_read_allowed(w.status):raise MediaDenied('Resource is not currently accessible')
+            # Bound this byte-buffer path. Large media needs streaming adapter;
+            # never load huge Ugoira archives into the decode/cache pool.
+            if f.file_size>32*1024**2:raise ValueError('Use streaming media path')
+            asset=Asset(Path(v.storage_path),f.file_path,f.file_hash,f.file_size,w.type,f.file_type,f.page_index,w.page_count)
+            key=(v.id,f.id,f.file_hash,f.file_size)
+            mime=mimetypes.guess_type(f.file_path)[0] or 'application/octet-stream'
+        data=await self.cache.read(key,lambda:self.storage.read(asset))
+        # Access may have changed during codec execution; fail closed on revoke.
+        async with self.session_factory() as s:
+            row=await LibraryRepository(s).registered_media(kind,pixiv_id,version_no,file_id)
+            if row is None or not cache_read_allowed(row[0].status) or (row[1].id,row[2].id,row[2].file_hash,row[2].file_size)!=key:
+                raise MediaDenied('Resource access or registration changed')
+        return data,mime
+
+    async def novel_body(self,pixiv_id,*,version_no=None):
+        detail=await self.detail('novel',pixiv_id,version_no=version_no)
+        if detail is None:raise FileNotFoundError('No such novel')
+        if not detail['accessible']:raise MediaDenied('Novel is not currently accessible')
+        body=next((f for f in detail['files'] if f['file_type']=='novel_txt'),None)
+        if body is None:raise FileNotFoundError('Missing registered novel body')
+        data,_=await self.media('novel',pixiv_id,detail['version'],body['id'])
+        return data.decode('utf-8')

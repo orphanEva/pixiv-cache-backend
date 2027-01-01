@@ -166,6 +166,8 @@ class TransparentStorage:
         with self._locked(version, shared=True):
             entry = self._manifest(version)['files'].get(asset.file_path)
             if entry is None:
+                if not raw.is_file() or raw.stat().st_size != asset.original_size:
+                    raise ValueError("Raw file size does not match DB registration")
                 return raw.read_bytes()
             if raw.exists():
                 data = raw.read_bytes()
