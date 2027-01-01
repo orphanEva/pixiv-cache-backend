@@ -1,0 +1,206 @@
+"""Integrated V10 loop tests: isolated SQLite, fake Redis, reversible codec."""
+import asyncio
+import hashlib
+import os
+from datetime import timedelta
+from io import BytesIO
+from types import SimpleNamespace
+
+import fakeredis.aioredis
+import httpx
+import pytest
+from PIL import Image
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+
+from app.core.errors import ArchiveStorageError, PixivNotFoundError, PixivUnavailableError
+from app.core.v10_disk_policy import DiskAdmissionPolicy, DiskDecision
+from app.core.v10_mount import ArchiveMount
+from app.models.v10 import V10Base, ResourceStatus, WorkVersionFile, SyncSubscription
+from app.repositories.v10_archive import now
+from app.repositories.v10_subscriptions import SubscriptionRepository
+from app.schemas.pixiv import DiscoveryPage, DiscoveredWork
+from app.models.work import WorkType
+from app.services.v10_runtime import assemble_runtime, COMP_CURSOR
+from app.v10_app import create_app
+from test_v10_archive_service import Client, Materializer, snap
+from test_v10_foundation import TestCodec
+
+class RuntimeClient(Client):
+    async def get_authenticated_user_id(self):
+        return 10
+
+    async def get_illust_snapshot(self, pixiv_id):
+        s = await super().get_illust_snapshot(pixiv_id)
+        s.pixiv_id = pixiv_id
+        return s
+
+    async def discover_author_illusts(self, uid, cursor):
+        return DiscoveryPage(items=[DiscoveredWork(pixiv_id=42, author_id=int(uid),
+                                       author_name='author', work_type=WorkType.ILLUST)])
+
+class RuntimeMaterializer(Materializer):
+    async def materialize(self, snapshot, number):
+        path, files = await super().materialize(snapshot, number)
+        out = BytesIO()
+        Image.new('RGB', (128,128), 'blue').save(out, 'JPEG')
+        data = out.getvalue() + b'\0'*50000
+        for f in files:
+            from pathlib import Path
+            Path(f['local_path']).write_bytes(data)
+            f.update(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        return path, files
+
+@pytest.fixture
+async def system(tmp_path):
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with engine.begin() as c:
+        await c.run_sync(V10Base.metadata.create_all)
+        await c.execute(text('INSERT INTO schema_version(id,version) VALUES (1,10)'))
+    sessions = async_sessionmaker(engine)
+    redis = fakeredis.aioredis.FakeRedis()
+    client = RuntimeClient()
+    client.snapshot = snap()
+    mount = next(p for p in (tmp_path,*tmp_path.parents) if os.path.ismount(p))
+    materializer = RuntimeMaterializer(tmp_path)
+    runtime = assemble_runtime(sessions=sessions,redis=redis,client=client,materializer=materializer,
+            storage_root=tmp_path,mount_point=mount,main_account_id=10,deployment_id='test',
+            codec=TestCodec(),disk_policy=DiskAdmissionPolicy(3,2,1),
+            allow_compression=True,poll_seconds=.02)
+    async with sessions() as s:
+        author=await SubscriptionRepository(s).observe_author(1,reason='direct_bookmark')
+        author.include_novel=False
+        await s.commit()
+    await runtime.initialize()
+    yield SimpleNamespace(r=runtime,client=client,sessions=sessions,redis=redis,root=tmp_path,
+                          aq=runtime.archive_worker.queue,cq=runtime.compression.queue)
+    await runtime.stop()
+    await redis.aclose()
+    await engine.dispose()
+
+async def enqueue(s,wid=42):
+    return await s.aq.enqueue(account_id=10,work_type='illust',pixiv_id=wid,author_id=1)
+
+async def test_runtime_end_to_end(system):
+    s=system
+    app=create_app(s.r,api_key='a'*32,start_workers=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as c:
+        assert (await c.get('/api/sync/status')).status_code==401
+        c.headers['X-API-Key']='a'*32
+        assert (await c.get('/api/sync/status')).json()['sync_paused']
+        await s.r.start()
+        await asyncio.sleep(.05)
+        await s.r.stop()
+        assert s.client.calls==0
+        s.r.stop_event.clear()
+        assert (await c.post('/api/sync/resume')).json()=={'paused':False}
+        await s.r.sync_tick()
+        assert (await s.aq.status())['queued']==1
+        assert (await s.r.archive_tick()).outcome=='archived'
+        assert s.client.calls==1
+        assert (await s.cq.status())['normal']==2
+        assert (await c.post('/api/sync/pause')).json()=={'paused':True}
+        assert await s.r.archive_tick() is None
+        assert await s.r.compression_tick() is None
+        assert (await c.post('/api/compression/resume')).json()=={'paused':False}
+        assert await s.r.compression_tick()=='compressed'
+        assert await s.r.compression_tick()=='compressed'
+        assert (await c.post('/api/sync/resume')).status_code==200
+        assert await enqueue(s)=='queued'
+        assert (await s.r.archive_tick()).outcome=='already_archived'
+        assert s.client.calls==1
+        async with s.sessions() as db:
+            f=(await db.scalars(select(WorkVersionFile).where(WorkVersionFile.page_index==1))).one()
+        data,mime=await s.r.library.media('illust',42,1,f.id)
+        assert hashlib.sha256(data).hexdigest()==f.file_hash and mime=='image/jpeg'
+        directory=s.root/'illust/42/versions/1'
+        assert len(list(directory.glob('*.jpg')))==3
+        assert len(list(directory.rglob('*.jxl')))==2
+
+async def test_disk_defer_and_terminal_ledger(system,monkeypatch):
+    s=system
+    await s.r.set_sync_paused(False)
+    s.r.archive_worker.delay_ms=10
+    assert await enqueue(s)=='queued'
+    with monkeypatch.context() as m:
+        m.setattr(DiskAdmissionPolicy,'check',lambda *a,**k:DiskDecision(False,'disk_pause_all',0))
+        r=await s.r.archive_tick()
+        assert (r.outcome,r.reason)==('deferred','disk_pause_all')
+        assert s.client.calls==0
+        assert (await s.aq.status())['delayed']==1
+    await asyncio.sleep(.03)
+    s.client.error=PixivNotFoundError('test')
+    assert (await s.r.archive_tick()).outcome=='recorded_failure'
+    async with s.sessions() as db:
+        row=(await db.scalars(select(ResourceStatus))).one()
+        assert (row.scope,row.status,row.missing_count)==('primary:10','suspected_missing',1)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='cooldown'
+    assert s.client.calls==1
+    async with s.sessions() as db:
+        await db.execute(update(ResourceStatus).values(next_check_at=now()-timedelta(seconds=1)))
+        await db.commit()
+    s.client.error=None
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    async with s.sessions() as db:
+        row=(await db.scalars(select(ResourceStatus))).one()
+        assert row.status=='recovered'
+
+async def test_transient_retry_and_compression_hold(system,monkeypatch):
+    s=system
+    await s.r.set_sync_paused(False)
+    s.r.archive_worker.max_attempts=2
+    s.r.archive_worker.delay_ms=10
+    s.client.error=PixivUnavailableError('test')
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='deferred'
+    await asyncio.sleep(.03)
+    assert (await s.r.archive_tick()).reason=='retry_exhausted'
+    async with s.sessions() as db:
+        row=(await db.scalars(select(ResourceStatus))).one()
+        assert row.scope=='local:10'
+    s.client.error=None
+    assert await enqueue(s,43)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    await s.r.set_compression_paused(False)
+    s.r.compression.max_attempts=2
+    s.r.compression.retry_delay_ms=10
+    def broken(*a,**k):raise ValueError('codec error')
+    monkeypatch.setattr(s.r.compression.storage,'compress',broken)
+    assert await s.r.compression_tick()=='deferred'
+    assert await s.r.compression_tick()=='deferred'
+    await asyncio.sleep(.03)
+    assert await s.r.compression_tick()=='held_failure'
+    assert (await s.cq.status())['failed']==1
+    assert len(list((s.root/'illust/43/versions/1').glob('*.jpg')))==3
+
+async def test_cursor_and_binding(system):
+    s=system
+    await s.r.set_sync_paused(False)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='archived'
+    await s.r.set_compression_paused(False)
+    s.cq.max_pending=1
+    # Initial normal queue has two jobs; finish both to exercise backfill pressure.
+    while job:=await s.cq.claim():
+        assert await s.cq.finish(job)
+    result=await s.r.compression_backfill_tick()
+    assert result['full'] and result['queued']==1
+    assert await s.redis.get(COMP_CURSOR)
+    job=await s.cq.claim()
+    assert await s.cq.finish(job)
+    result=await s.r.compression_backfill_tick()
+    assert result['end'] and result['queued']==1
+    s.r.deployment_id='other'
+    with pytest.raises(RuntimeError,match='another deployment'):
+        await s.r.initialize()
+
+def test_mount_identity(tmp_path):
+    mount=next(p for p in (tmp_path,*tmp_path.parents) if os.path.ismount(p))
+    root=tmp_path/'archive'
+    root.mkdir()
+    guard=ArchiveMount.verify(root,mount)
+    root.rename(tmp_path/'old')
+    root.mkdir()
+    with pytest.raises(ArchiveStorageError):guard.check()

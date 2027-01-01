@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import json
 import uuid
 
-from app.queues.compression import CLAIM, RENEW, FINISH
+from app.queues.compression import CLAIM, RENEW, FINISH, DEFER
 from app.repositories.v10_archive import namespace
 
 PAUSE_KEY = 'pixiv:v10:{sync}:paused'
@@ -19,16 +19,18 @@ ENQUEUE = '''
 if redis.call('GET',KEYS[8])~='0' then return 'paused' end
 local id=ARGV[1]
 if redis.call('HEXISTS',KEYS[3],id)==1 then return 'duplicate' end
-if redis.call('ZCARD',KEYS[1])+redis.call('ZCARD',KEYS[2])+redis.call('ZCARD',KEYS[4])>=tonumber(ARGV[2]) then return 'full' end
-redis.call('HSET',KEYS[9],id,ARGV[3])
+if redis.call('HLEN',KEYS[3])>=tonumber(ARGV[2]) then return 'full' end
+redis.call('HSET',KEYS[12],id,ARGV[3])
 redis.call('HSET',KEYS[3],id,'1')
 redis.call('ZADD',KEYS[1],redis.call('INCR',KEYS[5]),id)
 return 'queued'
 '''
 # Same tested lease protocol, but missing pause key means paused.
-ARCHIVE_CLAIM = CLAIM.replace("=='1'", "~='0'", 1).replace('return {id,token}', "return {id,token,redis.call('HGET',KEYS[9],id)}")
-ARCHIVE_FINISH = FINISH.replace("else redis.call('HDEL',KEYS[3],id) end",
-                               "else redis.call('HDEL',KEYS[3],id); redis.call('HDEL',KEYS[9],id) end")
+ARCHIVE_CLAIM = CLAIM.replace("=='1'", "~='0'", 1).replace(
+    "return {id,token,redis.call('HGET',KEYS[10],id) or '0'}",
+    "return {id,token,redis.call('HGET',KEYS[12],id),redis.call('HGET',KEYS[10],id) or '0'}")
+ARCHIVE_FINISH = FINISH.replace("redis.call('HDEL',KEYS[11],id) end",
+                               "redis.call('HDEL',KEYS[11],id); redis.call('HDEL',KEYS[12],id) end")
 
 
 def positive_id(value):
@@ -63,6 +65,7 @@ class ArchiveClaim:
     pixiv_id: int
     author_id: str
     work_type: str
+    attempts: int = 0
 
 
 class ArchiveDispatchQueue:
@@ -71,7 +74,7 @@ class ArchiveDispatchQueue:
             raise ValueError('Invalid archive queue limits')
         self.redis, self.max_pending, self.lease_ms = redis, max_pending, lease_ms
         prefix = 'pixiv:v10:{sync}:archive:'
-        self.keys = [prefix + k for k in ('ready','reserved_lane','active','running','seq','tokens','streak')] + [PAUSE_KEY, prefix+'payload']
+        self.keys = [prefix + k for k in ('ready','reserved_lane','active','running','seq','tokens','streak')] + [PAUSE_KEY, prefix+'delayed', prefix+'attempts', prefix+'failed', prefix+'payload']
 
     async def enqueue(self, *, account_id, work_type, pixiv_id, author_id):
         account, wid, aid = map(positive_id, (account_id, pixiv_id, author_id))
@@ -85,8 +88,8 @@ class ArchiveDispatchQueue:
         row = await self.redis.eval(ARCHIVE_CLAIM, len(self.keys), *self.keys, uuid.uuid4().hex, self.lease_ms)
         if not row:
             return None
-        key, token, payload = map(decode, row)
-        return ArchiveClaim(key, token, **json.loads(payload))
+        key, token, payload, attempts = map(decode, row)
+        return ArchiveClaim(key, token, **json.loads(payload), attempts=int(attempts))
 
     async def renew(self, claim):
         return bool(await self.redis.eval(RENEW, len(self.keys), *self.keys, claim.key, claim.token, self.lease_ms))
@@ -94,6 +97,12 @@ class ArchiveDispatchQueue:
     async def finish(self, claim, *, retry=False):
         return bool(await self.redis.eval(ARCHIVE_FINISH, len(self.keys), *self.keys, claim.key, claim.token, '1' if retry else '0'))
 
+    async def defer(self,claim,*,delay_ms,failure=False):
+        if not 1<=delay_ms<=86_400_000:
+            raise ValueError('Invalid archive retry delay')
+        return bool(await self.redis.eval(DEFER,len(self.keys),*self.keys,claim.key,claim.token,
+                                          delay_ms,'1' if failure else '0',''))
+
     async def status(self):
         return dict(queued=await self.redis.zcard(self.keys[0]), running=await self.redis.zcard(self.keys[3]),
-                    paused=await SyncControl(self.redis).paused())
+                    delayed=await self.redis.zcard(self.keys[8]),paused=await SyncControl(self.redis).paused())

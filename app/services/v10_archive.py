@@ -117,7 +117,7 @@ class ArchiveService:
             await session.commit()
         return await self._result('unchanged', work, version, queue=True, status='active')
 
-    async def archive(self, kind, pixiv_id, *, recheck=False):
+    async def archive(self, kind, pixiv_id, *, recheck=False, before_download=None):
         kind = namespace(kind)
         pixiv_id = int(pixiv_id)
         if pixiv_id <= 0:
@@ -141,7 +141,7 @@ class ArchiveService:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise PixivUnavailableError('Archive writer busy') from exc
-            return await self._archive(lease, kind, pixiv_id, recheck=recheck)
+            return await self._archive(lease, kind, pixiv_id, recheck=recheck, before_download=before_download)
         finally:
             if fd is not None:
                 os.close(fd)
@@ -159,7 +159,7 @@ class ArchiveService:
             await self._guard(lease)
             self.materializer.quarantine_uncommitted_version(snapshot.work_type, snapshot.pixiv_id, number)
 
-    async def _archive(self, lease, kind, pixiv_id, *, recheck):
+    async def _archive(self, lease, kind, pixiv_id, *, recheck, before_download):
         work, version, files = await self._load(kind, pixiv_id)
         if work:
             # Do not reactivate previously restricted resources based on local files.
@@ -213,6 +213,8 @@ class ArchiveService:
         # outcome or another writer after lease loss. Never auto-delete it.
         if target.exists() or target.is_symlink():
             raise ArchiveStorageError('Unreconciled version directory exists')
+        if before_download is not None:
+            await before_download(snapshot)
         await self._guard(lease)
         folder, materialized = await self.materializer.materialize(snapshot, number)
         if Path(folder) != target:

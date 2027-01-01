@@ -15,10 +15,14 @@ from app.storage.transparent_storage import Asset, TransparentStorage
 
 
 class CompressionService:
-    def __init__(self, session_factory, queue, storage: TransparentStorage):
+    def __init__(self, session_factory, queue, storage: TransparentStorage, *, admission=None, max_attempts=3, retry_delay_ms=60000):
         self.session_factory = session_factory
         self.queue = queue
         self.storage = storage
+        self.admission=admission
+        if not 1<=max_attempts<=10 or not 1<=retry_delay_ms<=3_600_000:
+            raise ValueError('Invalid compression retry settings')
+        self.max_attempts,self.retry_delay_ms=max_attempts,retry_delay_ms
 
     def _select_assets(self):
         images = aliased(WorkVersionFile)
@@ -80,9 +84,7 @@ class CompressionService:
         """Claim one file, renew lease while a blocking codec runs off-loop.
 
         First-phase worker never deletes originals; later runtime integration
-        must coordinate deletion with the V10 publish/access policies. On
-        exception leave lease to expire; caller records failure and applies
-        bounded retry/backoff before enabling continuous polling.
+        must coordinate deletion with the V10 publish/access policies. Exceptions are retried with bounded backoff and then held for review.
         """
         claim = await self.queue.claim()
         if claim is None:
@@ -99,6 +101,9 @@ class CompressionService:
             if asset is None:
                 result = 'missing_registration'
             else:
+                reason=await self.admission(asset) if self.admission else None
+                if reason:
+                    return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms) else 'lease_lost'
                 task = asyncio.create_task(asyncio.to_thread(self.storage.compress, asset, remove_original=False))
                 try:
                     result = await asyncio.shield(task)
@@ -108,6 +113,13 @@ class CompressionService:
             if not await self.queue.finish(claim):
                 return 'lease_lost'
             return result
+        except Exception as exc:
+            # Raw originals remain intact. Bound retries, hold failure IDs for
+            # explicit inspection/retry without allowing them to vanish.
+            held=claim.attempts+1>=self.max_attempts
+            saved=await self.queue.defer(claim,delay_ms=min(86_400_000,self.retry_delay_ms*2**claim.attempts),
+                                         failure=True,hold_reason=type(exc).__name__ if held else None)
+            return ('held_failure' if held else 'deferred') if saved else 'lease_lost'
         finally:
             hb.cancel()
             await asyncio.gather(hb,return_exceptions=True)

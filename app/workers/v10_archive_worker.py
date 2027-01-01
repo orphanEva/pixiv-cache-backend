@@ -1,0 +1,152 @@
+"""Consume V10 archive queue with account, storage and live admission guards."""
+from __future__ import annotations
+import asyncio
+import logging
+from dataclasses import dataclass
+
+from app.core.errors import (ArchiveStorageError,PixivAuthError,PixivAuthenticationError,
+    PixivAuthenticationUnavailableError,PixivNotFoundError,PixivRestrictedError,
+    PixivUnavailableError,is_retryable_archive_error)
+from app.models.v10 import Author
+from app.queues.v10_archive_dispatch import SyncControl,positive_id
+from app.repositories.v10_archive import ArchiveRepository,V10Conflict
+from app.repositories.v10_resource_status import ResourceLedger
+
+logger=logging.getLogger(__name__)
+
+
+class Deferred(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class WorkerResult:
+    outcome:str
+    reason:str|None=None
+
+
+class ArchiveWorker:
+    def __init__(self,sessions,queue,archive,*,client,main_account_id,mount,disk_policy,ledger=None,
+                 max_attempts=4,delay_ms=60_000):
+        if not 1<=max_attempts<=10 or not 1<=delay_ms<=3_600_000:
+            raise ValueError('Invalid worker retry settings')
+        if getattr(client,'public_only',False) or not archive.primary or archive.client is not client:
+            raise ValueError('Primary archive worker required')
+        self.sessions,self.queue,self.archive=sessions,queue,archive
+        self.client,self.account=client,positive_id(main_account_id)
+        self.mount,self.disk=mount,disk_policy
+        if archive.storage.root!=mount.root:
+            raise ValueError('Archive worker root differs from guarded mount')
+        self.control=SyncControl(queue.redis)
+        self.ledger=ledger or ResourceLedger(sessions)
+        self.max_attempts,self.delay_ms=max_attempts,delay_ms
+
+    async def _load(self,claim):
+        async with self.sessions() as s:
+            repo=ArchiveRepository(s)
+            await repo.assert_schema()
+            work=await repo.get(claim.kind,claim.pixiv_id)
+            author=await s.get(Author,work.author_id if work else claim.author_id)
+            return work,author.discovery_type if author else None
+
+    async def _admit(self,kind,discovery):
+        if await self.control.paused():raise Deferred('paused')
+        try:self.mount.check()
+        except ArchiveStorageError as exc:raise Deferred('mount_unavailable') from exc
+        if discovery is None:raise V10Conflict('Missing author evidence')
+        decision=self.disk.check(self.mount.root,work_type=kind,discovery_type=discovery)
+        if not decision.allowed:raise Deferred(decision.reason)
+
+    async def run_one(self):
+        claim=await self.queue.claim()
+        if claim is None:return None
+        lost=False
+        work,discovery=None,None
+        async def guard():
+            if lost or not await self.queue.renew(claim):
+                raise PixivUnavailableError('Archive queue lease lost')
+        async def heartbeat():
+            nonlocal lost
+            try:
+                while True:
+                    await asyncio.sleep(self.queue.lease_ms/3000)
+                    if not await self.queue.renew(claim):
+                        lost=True;return
+            except Exception:
+                lost=True
+        hb=asyncio.create_task(heartbeat())
+        async def defer(reason,*,failure=False,delay=None):
+            result=await self.queue.defer(claim,delay_ms=delay or self.delay_ms,failure=failure)
+            return WorkerResult('deferred' if result else 'lease_lost',reason)
+        async def terminal(status,error_type,*,local):
+            await self.ledger.failure(claim,status=status,error_type=error_type,local=local,guard=guard)
+            return WorkerResult('recorded_failure' if await self.queue.finish(claim) else 'lease_lost',status)
+        try:
+            if claim.account_id!=self.account:
+                # New deployment/account must never consume stale private jobs.
+                await self.control.set_paused(True)
+                return await defer('account_mismatch')
+            if await self.control.paused():return await defer('paused')
+            try:self.mount.check()
+            except ArchiveStorageError:return await defer('mount_unavailable')
+            work,discovery=await self._load(claim)
+            # A local complete archive is allowed even when image downloads are
+            # gated. It never needs auth or remote requests for compression handoff.
+            recheck=bool(work and work.status!='active')
+            if await self.ledger.cooldown(claim,local=True):
+                return WorkerResult('cooldown' if await self.queue.finish(claim) else 'lease_lost')
+            if work is None or recheck:
+                if await self.ledger.cooldown(claim):
+                    return WorkerResult('cooldown' if await self.queue.finish(claim) else 'lease_lost')
+                await self._admit(work.type if work else claim.work_type,discovery)
+                if positive_id(await self.client.get_authenticated_user_id())!=self.account:
+                    raise PixivAuthenticationError('Primary account mismatch')
+            async def before_download(snapshot):
+                # Metadata may change between discovery and consumption. Never
+                # trust a stale category or creator to bypass the disk gate.
+                await guard()
+                if positive_id(snapshot.author_id)!=(work.author_id if work else claim.author_id):
+                    raise V10Conflict('Creator changed since discovery')
+                if positive_id(await self.client.get_authenticated_user_id())!=self.account:
+                    raise PixivAuthenticationError('Primary account mismatch')
+                _,live_source=await self._load(claim)
+                await self._admit(snapshot.work_type.value,live_source)
+            await guard()
+            if await self.control.paused():return await defer('paused')
+            result=await self.archive.archive(claim.kind,claim.pixiv_id,recheck=recheck,before_download=before_download)
+            if result.outcome=='needs_repair':
+                return await terminal('local_repair_required','MissingRegisteredFile',local=True)
+            if result.outcome=='inline_images_deferred':
+                return await terminal('local_repair_required','InlineImagesDeferred',local=True)
+            if result.outcome not in ('already_archived','archived','updated','unchanged'):
+                return await terminal('archive_failed','UnexpectedArchiveOutcome',local=True)
+            await self.ledger.recovered(claim,remote=result.outcome!='already_archived',guard=guard)
+            return WorkerResult(result.outcome if await self.queue.finish(claim) else 'lease_lost')
+        except Deferred as exc:
+            return await defer(str(exc))
+        except (PixivAuthError,PixivAuthenticationUnavailableError):
+            await self.control.set_paused(True)
+            return await defer('authentication_unavailable')
+        except (PixivNotFoundError,PixivRestrictedError) as exc:
+            # Primary account was bound before the remote operation.
+            return await terminal('suspected_missing' if isinstance(exc,PixivNotFoundError) else 'restricted',
+                                  type(exc).__name__,local=False)
+        except ArchiveStorageError as exc:
+            # A mount or capacity change is admission failure, not corruption.
+            try:self.mount.check()
+            except ArchiveStorageError:return await defer('mount_unavailable')
+            if discovery is not None:
+                decision=self.disk.check(self.mount.root,work_type=work.type if work else claim.work_type,discovery_type=discovery)
+                if not decision.allowed:return await defer(decision.reason)
+            return await terminal('local_repair_required',type(exc).__name__,local=True)
+        except Exception as exc:
+            if lost:return WorkerResult('lease_lost')
+            if is_retryable_archive_error(exc) or isinstance(exc,(OSError,V10Conflict)):
+                if claim.attempts+1<self.max_attempts:
+                    return await defer(type(exc).__name__,failure=True,delay=min(86_400_000,self.delay_ms*(2**claim.attempts)))
+                return await terminal('retry_exhausted',type(exc).__name__,local=True)
+            # Do not ack an unexpected exception until it is durable.
+            return await terminal('archive_failed',type(exc).__name__,local=True)
+        finally:
+            hb.cancel()
+            await asyncio.gather(hb,return_exceptions=True)

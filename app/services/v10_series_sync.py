@@ -12,6 +12,10 @@ from app.models.v10 import Author, Series, SeriesMember, SyncSubscription
 from app.queues.v10_archive_dispatch import SyncControl, positive_id
 from app.repositories.v10_archive import ArchiveRepository, V10Conflict, now
 from app.repositories.v10_series import SeriesRepository
+from app.repositories.v10_sync_backoff import record_sync_backoff
+import logging
+
+logger=logging.getLogger(__name__)
 
 SERIES_TYPES=('novel_series','manga_series','followed_series','watchlist')
 
@@ -60,6 +64,10 @@ class SeriesSyncService:
         lease=RenewingRedisLock(self.redis,f'pixiv:v10:subscription:{int(sid)}',ttl_seconds=120,wait_seconds=0)
         if not await lease.acquire():return SeriesStep('busy')
         try:return await self._step(sid,lease)
+        except Exception as exc:
+            try:await record_sync_backoff(self.sessions,sid,lease,exc,seconds=self.deferred_seconds)
+            except Exception:logger.warning('v10_series_backoff_failed',extra={'subscription_id':sid})
+            raise
         finally:await lease.release()
 
     def _save(self,row,state,*,done=False,deferred=False):

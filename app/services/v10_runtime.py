@@ -1,0 +1,253 @@
+"""Explicit V10 runtime assembly. No global settings, connections, or startup
+side effects on import. Production environment/config integration is separate.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+import shutil
+import time
+import uuid
+
+from app.core.errors import ArchiveStorageError, PixivAuthError, PixivAuthenticationUnavailableError
+from app.core.redis_lock import RenewingRedisLock
+from app.core.v10_disk_policy import DiskAdmissionPolicy
+from app.core.v10_mount import ArchiveMount
+from app.queues.compression import CompressionQueue
+from app.queues.v10_archive_dispatch import ArchiveDispatchQueue, SyncControl, positive_id, decode
+from app.repositories.v10_archive import ArchiveRepository
+from app.services.v10_archive import ArchiveService
+from app.services.v10_author_profile import AuthorProfileService
+from app.services.v10_compression import CompressionService
+from app.services.v10_library import LibraryService, DecodedCache
+from app.services.v10_sync import SyncService
+from app.storage.transparent_storage import TransparentStorage
+from app.storage.v10_avatar import AvatarStorage
+from app.workers.v10_archive_worker import ArchiveWorker
+
+logger=logging.getLogger(__name__)
+BINDING_KEY='pixiv:v10:runtime:binding'
+COMP_CURSOR='pixiv:v10:{compression}:backfill-state'
+PROFILE_CURSOR='pixiv:v10:{sync}:profile-backfill-state'
+
+SET_IF_OWNER="""
+if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+redis.call('SET',KEYS[2],ARGV[2]); return 1
+"""
+
+
+class V10Runtime:
+    def __init__(self,*,sessions,redis,mount,account_id,deployment_id,sync,archive_worker,
+                 compression,profiles,library,allow_compression=False,archive_workers=1,compression_workers=2,
+                 poll_seconds=1,backfill_interval=86400):
+        if (not isinstance(deployment_id,str) or not deployment_id.strip() or len(deployment_id)>128
+                or not 1<=archive_workers<=8 or not 1<=compression_workers<=12
+                or not 0.01<=poll_seconds<=60 or not 60<=backfill_interval<=604800):
+            raise ValueError('Invalid V10 runtime settings')
+        self.sessions,self.redis,self.mount=sessions,redis,mount
+        self.account_id=positive_id(account_id)
+        self.deployment_id=deployment_id
+        self.sync,self.archive_worker,self.compression,self.profiles,self.library=sync,archive_worker,compression,profiles,library
+        self.control=SyncControl(redis)
+        self.allow_compression=allow_compression
+        self.archive_workers,self.compression_workers=archive_workers,compression_workers
+        self.poll_seconds,self.backfill_interval=poll_seconds,backfill_interval
+        self.tasks=[]
+        self.stop_event=asyncio.Event()
+        self.initialized=False
+
+    async def initialize(self):
+        # No calls to Pixiv or DDL. Fail before starting any worker.
+        self.mount.check()
+        async with self.sessions() as s:
+            await ArchiveRepository(s).assert_schema()
+        await self.redis.ping()
+        binding=json.dumps(dict(deployment=self.deployment_id,account=self.account_id,root=str(self.mount.root)),
+                           sort_keys=True,separators=(',',':'))
+        await self.redis.set(BINDING_KEY,binding,nx=True)
+        if decode(await self.redis.get(BINDING_KEY))!=binding:
+            raise RuntimeError('V10 Redis namespace belongs to another deployment')
+        # On a new Redis DB, both groups start paused. Subsequent starts honor
+        # persistent flags; a disabled codec rollout cannot start workers.
+        from app.queues.v10_archive_dispatch import PAUSE_KEY
+        await self.redis.set(PAUSE_KEY,'1',nx=True)
+        await self.redis.set(self.compression.queue.keys[7],'1',nx=True)
+        if not self.allow_compression:
+            await self.compression.queue.pause(True)
+        self.initialized=True
+
+    def _ready(self):
+        if not self.initialized:raise RuntimeError('V10 runtime not initialized')
+        self.mount.check()
+
+    async def set_sync_paused(self,paused):
+        if not self.initialized:raise RuntimeError('V10 runtime not initialized')
+        if not paused:self.mount.check()
+        await self.control.set_paused(paused)
+        return await self.control.paused()
+
+    async def set_compression_paused(self,paused):
+        if not self.initialized:raise RuntimeError('V10 runtime not initialized')
+        if not paused:
+            self.mount.check()
+            if not self.allow_compression:raise ValueError('Compression rollout is not enabled')
+        await self.compression.queue.pause(paused)
+        return (await self.compression.queue.status())['paused']
+
+    async def sync_tick(self):
+        self._ready()
+        if await self.control.paused():return 0
+        ids=await self.sync.due(limit=8)
+        for sid in ids:
+            if self.stop_event.is_set() or await self.control.paused():break
+            try:await self.sync.step(sid)
+            except (PixivAuthError,PixivAuthenticationUnavailableError):
+                await self.control.set_paused(True)
+                break
+            except Exception as exc:
+                # Per-subscription backoff was persisted by service; leave the
+                # cursor untouched and continue other subscriptions.
+                logger.warning('v10_sync_step_failed',extra={'subscription_id':sid,'error_type':type(exc).__name__})
+        return len(ids)
+
+    async def archive_tick(self):
+        self._ready()
+        return await self.archive_worker.run_one()
+
+    async def compression_tick(self):
+        self._ready()
+        if not self.allow_compression:return None
+        return await self.compression.run_one()
+
+    async def _cursor(self,key):
+        data=await self.redis.get(key)
+        return json.loads(decode(data)) if data else {'cursor':None,'next_pass':0}
+
+    async def _save_cursor(self,key,lock_key,token,state):
+        if not await self.redis.eval(SET_IF_OWNER,2,lock_key,key,token,json.dumps(state,separators=(',',':'))):
+            raise RuntimeError('Backfill cursor lease lost')
+
+    async def compression_backfill_tick(self):
+        self._ready()
+        if not self.allow_compression or (await self.compression.queue.status())['paused']:return None
+        key=COMP_CURSOR
+        lock_key=key+':lock'
+        token=uuid.uuid4().hex
+        lease=RenewingRedisLock(self.redis,lock_key,ttl_seconds=120,wait_seconds=0)
+        if not await lease.acquire(token=token):return None
+        try:
+            state=await self._cursor(key)
+            if state['next_pass']>time.time():return None
+            result=await self.compression.backfill_batch(state['cursor'] or 0,limit=128)
+            if result['end']:
+                state={'cursor':None,'next_pass':time.time()+self.backfill_interval}
+            else:
+                state={'cursor':result['next_cursor'],'next_pass':0}
+            lease.ensure_alive()
+            await self._save_cursor(key,lock_key,token,state)
+            return result
+        finally:await lease.release()
+
+    async def profile_backfill_tick(self):
+        self._ready()
+        if self.profiles is None or await self.control.paused():return None
+        key=PROFILE_CURSOR
+        lock_key=key+':lock'
+        token=uuid.uuid4().hex
+        lease=RenewingRedisLock(self.redis,lock_key,ttl_seconds=120,wait_seconds=0)
+        if not await lease.acquire(token=token):return None
+        try:
+            state=await self._cursor(key)
+            if state['next_pass']>time.time():return None
+            ids=await self.profiles.missing_batch(after_id=state['cursor'],limit=1)
+            if not ids:
+                state={'cursor':None,'next_pass':time.time()+self.backfill_interval}
+                result=None
+            else:
+                try:result=await self.profiles.refresh(ids[0])
+                except (PixivAuthError,PixivAuthenticationUnavailableError):
+                    await self.control.set_paused(True)
+                    return None
+                except Exception as exc:
+                    # Missing profile remains discoverable in the next pass.
+                    logger.warning('v10_profile_backfill_failed',extra={'author_id':ids[0],'error_type':type(exc).__name__})
+                    result=None
+                if await self.control.paused():return None
+                state={'cursor':ids[0],'next_pass':0}
+            lease.ensure_alive()
+            await self._save_cursor(key,lock_key,token,state)
+            return result
+        finally:await lease.release()
+
+    async def _loop(self,name,fn):
+        while not self.stop_event.is_set():
+            try:await fn()
+            except Exception as exc:
+                logger.warning('v10_worker_tick_failed',extra={'worker':name,'error_type':type(exc).__name__})
+            try:await asyncio.wait_for(self.stop_event.wait(),timeout=self.poll_seconds)
+            except TimeoutError:pass
+
+    async def start(self):
+        if self.tasks:raise RuntimeError('V10 runtime already running')
+        if not self.initialized:await self.initialize()
+        self.stop_event.clear()
+        workers=[('sync',self.sync_tick),('profile_backfill',self.profile_backfill_tick),
+                 ('compression_backfill',self.compression_backfill_tick)]
+        workers.extend((f'archive_{i}',self.archive_tick) for i in range(self.archive_workers))
+        workers.extend((f'compression_{i}',self.compression_tick) for i in range(self.compression_workers))
+        self.tasks=[asyncio.create_task(self._loop(name,fn),name='v10_'+name) for name,fn in workers]
+
+    async def stop(self):
+        # No new work once stopping; in-flight archive and codec operations
+        # drain cooperatively. Interrupted processes recover via queue leases.
+        self.stop_event.set()
+        if self.tasks:
+            await asyncio.gather(*self.tasks,return_exceptions=True)
+            self.tasks=[]
+
+    async def status(self):
+        try:self.mount.check();mounted=True
+        except ArchiveStorageError:mounted=False
+        return {'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
+                'archive_queue':await self.archive_worker.queue.status(),'compression_queue':await self.compression.queue.status(),
+                'compression_rollout_enabled':self.allow_compression,'workers_running':len([t for t in self.tasks if not t.done()])}
+
+
+def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,mount_point:Path,
+                     main_account_id,deployment_id,avatar_http_client=None,codec=None,disk_policy=None,
+                     allow_compression=False,archive_workers=1,compression_workers=2,
+                     archive_capacity=10000,compression_capacity=3000,poll_seconds=1):
+    mount=ArchiveMount.verify(storage_root,mount_point)
+    if Path(materializer.root).resolve()!=mount.root:
+        raise ValueError('Materializer root differs from guarded archive')
+    if getattr(client,'public_only',False):
+        raise ValueError('V10 assembly requires primary client')
+    disk=disk_policy or DiskAdmissionPolicy()
+    if disk.secondary_images_ready:
+        raise ValueError('Secondary image rollout requires verified original cleanup (not yet enabled)')
+    storage=TransparentStorage(mount.root,codec)
+    aq=ArchiveDispatchQueue(redis,max_pending=archive_capacity)
+    cq=CompressionQueue(redis,max_pending=compression_capacity,default_paused=True)
+
+    async def compression_admission(asset):
+        try:mount.check()
+        except ArchiveStorageError:return 'mount_unavailable'
+        # Until safe deletion is enabled, compression uses additional space.
+        # Keep a minimum reserve plus bounded codec staging overhead.
+        if shutil.disk_usage(mount.root).free<disk.all_archive_min_free_bytes+asset.original_size*5:
+            return 'compression_disk_reserve'
+        return None
+
+    compression=CompressionService(sessions,cq,storage,admission=compression_admission)
+    archive=ArchiveService(sessions,redis,client,materializer,storage,compression,primary=True)
+    profiles=AuthorProfileService(sessions,redis,client,AvatarStorage(mount.root,avatar_http_client),
+                                  main_account_id=main_account_id,disk_policy=disk) if avatar_http_client is not None else None
+    sync=SyncService(sessions,redis,client,aq,main_account_id=main_account_id,archive_root=mount.root,disk_policy=disk,profiles=profiles)
+    worker=ArchiveWorker(sessions,aq,archive,client=client,main_account_id=main_account_id,mount=mount,disk_policy=disk)
+    library=LibraryService(sessions,storage,DecodedCache())
+    return V10Runtime(sessions=sessions,redis=redis,mount=mount,account_id=main_account_id,deployment_id=deployment_id,
+                      sync=sync,archive_worker=worker,compression=compression,profiles=profiles,library=library,
+                      allow_compression=allow_compression,archive_workers=archive_workers,
+                      compression_workers=compression_workers,poll_seconds=poll_seconds)

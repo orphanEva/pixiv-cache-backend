@@ -1,0 +1,72 @@
+"""Isolated V10 ASGI factory. Explicit injected runtime; never import V9 app."""
+from contextlib import asynccontextmanager
+from fastapi import FastAPI,APIRouter,Depends,Header,HTTPException,Query
+from app.api.v10_library import make_library_router
+from app.core.security import authorized
+from app.core.errors import ArchiveStorageError
+from app.repositories.v10_archive import ArchiveRepository
+
+
+def create_app(runtime,*,api_key,start_workers=True):
+    @asynccontextmanager
+    async def lifespan(app):
+        await runtime.initialize()
+        if start_workers:await runtime.start()
+        try:yield
+        finally:await runtime.stop()
+
+    async def auth(x_api_key:str|None=Header(None)):
+        if len(api_key)<32:raise HTTPException(503,'API key not configured')
+        if not authorized(api_key,x_api_key):raise HTTPException(401,'Invalid API key')
+
+    app=FastAPI(title='Pixiv Cache V10',lifespan=lifespan)
+    app.include_router(make_library_router(runtime.library,api_key))
+    ops=APIRouter(dependencies=[Depends(auth)],tags=['v10-control'])
+
+    @app.get('/health/live')
+    async def live():return {'status':'ok'}
+
+    @app.get('/health/ready')
+    async def ready():
+        if not runtime.initialized:raise HTTPException(503,'V10 not initialized')
+        try:
+            runtime.mount.check()
+            await runtime.redis.ping()
+            async with runtime.sessions() as session:
+                await ArchiveRepository(session).assert_schema()
+        except Exception as exc:raise HTTPException(503,'V10 storage, schema or queue unavailable') from exc
+        return {'status':'ready'}
+
+    @ops.get('/api/sync/status')
+    async def status():return await runtime.status()
+
+    @ops.post('/api/sync/pause')
+    async def pause():return {'paused':await runtime.set_sync_paused(True)}
+
+    @ops.post('/api/sync/resume')
+    async def resume():
+        try:return {'paused':await runtime.set_sync_paused(False)}
+        except ArchiveStorageError as exc:raise HTTPException(409,'Archive mount unavailable') from exc
+
+    @ops.get('/api/compression/status')
+    async def compression_status():return await runtime.compression.queue.status()
+
+    @ops.post('/api/compression/pause')
+    async def compression_pause():return {'paused':await runtime.set_compression_paused(True)}
+
+    @ops.post('/api/compression/resume')
+    async def compression_resume():
+        try:return {'paused':await runtime.set_compression_paused(False)}
+        except (ValueError,ArchiveStorageError) as exc:raise HTTPException(409,str(exc)) from exc
+
+    @ops.get('/api/compression/failures')
+    async def compression_failures(cursor:int=Query(0,ge=0),count:int=Query(100,ge=1,le=500)):
+        return await runtime.compression.queue.failed(cursor,count)
+
+    @ops.post('/api/compression/failures/{file_id}/retry')
+    async def compression_retry(file_id:int):
+        if file_id<=0:raise HTTPException(422,'Invalid file ID')
+        return {'requeued':await runtime.compression.queue.retry_failed(file_id)}
+
+    app.include_router(ops)
+    return app
