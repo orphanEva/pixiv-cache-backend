@@ -1,5 +1,7 @@
 # Pixiv Cache Backend
 
+> **V10 development checkpoint — not deployable.** See [V10 refactor status](docs/V10_REFACTOR.md). Existing entrypoints remain V9 until the V10 integration is complete. Do not start this branch against production.
+
 当前版本 **v1.11.0 / schema v9**：新增 MCP stdio 服务，可让 MCP 客户端查询资料库、读取小说、下载归档、同步收藏、迁移账号收藏及补生成动图 MP4。
 使用 `python -m pip install -e ".[mcp]"` 安装后，以 `pixiv-cache-mcp` 或 `python -m app.mcp` 启动；需配置 `PIXIV_MCP_BACKEND_URL` 和 `PIXIV_MCP_API_KEY`，连接已运行的 HTTP 后端。
 完整客户端配置、轻量容器启动及只读模式见 [MCP 接入说明](docs/MCP.md)。MCP 本身无需新增表。
