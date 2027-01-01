@@ -236,6 +236,7 @@ class V10Runtime:
         if self.tasks:
             await asyncio.gather(*self.tasks,return_exceptions=True)
             self.tasks=[]
+        await self.library.statistics.close()
 
     async def status(self):
         try:self.mount.check();mounted=True

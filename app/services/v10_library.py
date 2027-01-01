@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 from app.core.security import cache_read_allowed
 from app.repositories.v10_library import LibraryRepository
+from app.services.v10_library_stats import LibraryStatsService
 from app.models.v10 import Author, WorkVersionFile
 from sqlalchemy import select, func
 from app.storage.v10_avatar import AvatarStorage
@@ -67,6 +68,7 @@ class DecodedCache:
 class LibraryService:
     def __init__(self,session_factory,storage:TransparentStorage,cache:DecodedCache):
         self.session_factory=session_factory;self.storage=storage;self.cache=cache
+        self.statistics=LibraryStatsService(session_factory)
 
     @staticmethod
     def _summary(work,name):
@@ -78,25 +80,46 @@ class LibraryService:
 
     async def works(self,**filters):
         async with self.session_factory() as s:
-            rows=await LibraryRepository(s).works(**filters)
-            return [self._summary(w,name) for w,name,_ in rows]
+            repo=LibraryRepository(s)
+            rows=await repo.works(**filters)
+            covers=await repo.work_covers([vid for w,_,vid in rows if cache_read_allowed(w.status)])
+            return [dict(self._summary(w,name),cover_url=self._media_url(w.work_kind,w.pixiv_id,w.current_version_no,covers.get(vid)) if cache_read_allowed(w.status) else None) for w,name,vid in rows]
 
     async def series(self,**filters):
         async with self.session_factory() as s:
-            rows=await LibraryRepository(s).series(**filters)
-            return [dict(id=a.id,pixiv_id=a.pixiv_id,type=a.type,title=a.title,caption=a.caption,author_id=a.author_id,author_name=name,published_total=a.published_total,is_completed=a.is_completed) for a,name in rows]
+            repo=LibraryRepository(s)
+            rows=await repo.series(**filters)
+            covers=await repo.series_covers([a.id for a,_ in rows])
+            return [dict(id=a.id,pixiv_id=a.pixiv_id,type=a.type,title=a.title,caption=a.caption,author_id=a.author_id,author_name=name,published_total=a.published_total,is_completed=a.is_completed,cover_url=self._media_url(*covers[a.id]) if a.id in covers else None) for a,name in rows]
 
-    async def series_detail(self,kind,pixiv_id):
+    async def series_detail(self,kind,pixiv_id,*,after_order=None,after_work_id=None,limit=100):
         async with self.session_factory() as s:
-            result=await LibraryRepository(s).series_detail(kind,pixiv_id)
+            result=await LibraryRepository(s).series_detail(kind,pixiv_id,after_order=after_order,after_work_id=after_work_id,limit=limit+1)
             if result is None:return None
             (series,name),chapters=result
-            return dict(id=series.id,pixiv_id=series.pixiv_id,type=series.type,title=series.title,caption=series.caption,author_id=series.author_id,author_name=name,published_total=series.published_total,is_completed=series.is_completed,chapters=[dict(pixiv_id=m.pixiv_work_id,work_id=m.work_id,order=m.series_order,status=m.status,title=title,accessible=cache_read_allowed(status) if status else False,kind=kind) for m,title,status,kind in chapters])
+            next_cursor=dict(after_order=chapters[limit-1][0].series_order,after_work_id=chapters[limit-1][0].pixiv_work_id) if len(chapters)>limit else None
+            return dict(id=series.id,pixiv_id=series.pixiv_id,type=series.type,title=series.title,caption=series.caption,author_id=series.author_id,author_name=name,published_total=series.published_total,is_completed=series.is_completed,chapters=[dict(pixiv_id=m.pixiv_work_id,work_id=m.work_id,order=m.series_order,status=m.status,title=title,accessible=cache_read_allowed(status) if status else False,kind=kind) for m,title,status,kind in chapters[:limit]],next_cursor=next_cursor)
+
+    @staticmethod
+    def _media_url(kind,pixiv_id,version_no,file_id):
+        return f'/media/{kind}/{pixiv_id}/versions/{version_no}/{file_id}' if file_id is not None else None
+
+    @staticmethod
+    def _author(a):
+        return dict(id=a.id,name=a.name,account=a.account,description=a.description,avatar_url=f'/api/library/authors/{a.id}/avatar' if a.avatar_path else None,discovery_type=a.discovery_type,counts={k:getattr(a,f'local_{k}_count') for k in ('novel','illust','manga','ugoira','novel_series','manga_series')})
 
     async def authors(self,**filters):
         async with self.session_factory() as s:
-            authors=await LibraryRepository(s).authors(**filters)
-            return [dict(id=a.id,name=a.name,account=a.account,description=a.description,avatar_url=f'/api/library/authors/{a.id}/avatar' if a.avatar_path else None,discovery_type=a.discovery_type,counts={k:getattr(a,f'local_{k}_count') for k in ('novel','illust','manga','ugoira','novel_series','manga_series')}) for a in authors]
+            return [self._author(a) for a in await LibraryRepository(s).authors(**filters)]
+
+    async def author(self,author_id):
+        async with self.session_factory() as s:
+            a=await LibraryRepository(s).author(author_id)
+            return self._author(a) if a else None
+
+    async def tags(self,**filters):
+        async with self.session_factory() as s:
+            return [dict(row) for row in await LibraryRepository(s).tags(**filters)]
 
     async def author_avatar(self, author_id):
         try:

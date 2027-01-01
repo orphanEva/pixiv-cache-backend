@@ -50,3 +50,20 @@ Checkpoint 7 supersedes the earlier pending runtime wiring notes. Checkpoint 8 a
 3. Media resolver and bounded decode cache, full real PNG/JPEG color/metadata and fault tests; wire compression queue after archive commit and backfill scanner, continuous lease renewal/backoff; no automatic raw deletion on first boot. Real storage capacity accounting and integrity audit.
 4. Mount and finish the local-only library router (tag/stat endpoints, streaming large media, pagination), dashboard and requeue; remove obsolete runtime routes, account migrations, relation graph, sources and AI processing; retain Ugoira conversion. Preserve existing security/rate-limit and queue fairness behavior.
 5. V10-only startup guard, new Redis namespace/database and default paused sync/compression, simple configuration and Docker dependencies, isolated MySQL/Redis integration and full regression. Keep `codex/mcp-server` unchanged; merge only complete verified V10 to `main`. Do not auto-execute DDL or delete old databases/Redis/metadata/media.
+
+### Checkpoint 11: local library query contract
+
+Exact actual-category standalone browsing (illust no longer implicitly includes
+manga/ugoira); separate series and bounded ordered chapter pages with missing
+chapters and null order preserved; bounded batched current cover lookups, with
+access-checked registered media URLs; exact numeric Pixiv ID search, translated
+tag search/filter and page-local tag counts; author detail, stable ID cursors
+with lookahead. Overview and original-file registration statistics are separate
+read-only background cached queries, with no startup scans, no forced refresh,
+one SQL refresh slot per API process and stale-on-error behavior. The storage
+statistic is logical provenance size, not compressed physical occupation.
+No schema, Redis key, archive, legacy/MCP or production deployment changes.
+See V10_DEPLOYMENT.md for the API contract. Frontend, real MySQL performance,
+large streaming media and the remaining sync/repair work are pending.
+
+Checkpoint 11 selected V10 + legacy adapter regression: 136 passed, 1 real-codec test skipped. SQLite/fake Redis; production MySQL performance unverified.

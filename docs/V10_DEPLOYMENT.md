@@ -158,3 +158,54 @@ The scan uses one in-process audit slot, tests on synthetic samples first.
 Structural backfill checks skip known successful/unsupported conversions, they
 do not replace full audits. Temporary decode still uses bounded-by-image
 software checks and OS temp files, not a persistent decoded image copy.
+
+## Local library API (checkpoint 11)
+
+All routes require the V10 API key and retain archive-mount checks. They are
+local-only and do not start remote synchronization or read novel bodies while
+browsing. There is no combined "all" listing or grouping parameter.
+
+- `GET /api/library/works?kind=illust&limit=30`: exact actual type
+  (`illust`, `manga`, `ugoira`, `novel`), excludes series members.
+  Optional `author_id`, `q`, `tag` (exact original tag name), `tag_id`
+  (local tag ID), and `status`. Numeric ASCII q searches exact Pixiv ID
+  in the selected category; text searches title, caption, author name and
+  original/translated tags. Does not search novel body. For the next page
+  pass `before_id=next_cursor`.
+- `GET /api/library/series?kind=novel&limit=30`: novel/manga series separately,
+  optional author/q, descending local ID cursor. `cover_url` refers to the
+  current registered first page/cover of the earliest accessible archived
+  member with a cover (known chapter order first). Novel inline images do
+  not substitute for covers. Work lists also supply `cover_url` where
+  available. URLs use the existing protected media route; no decoding at list
+  time. Missing or inaccessible cover is null.
+- `GET /api/library/series/{kind}/{pixiv_id}?limit=100`: ordered members,
+  including discovered missing chapters, known order before unknown.
+  Forward the returned `next_cursor.after_order` (omit if null) and
+  `next_cursor.after_work_id` to advance; no cursor on the last page.
+- `GET /api/library/authors` and `GET /api/library/authors/{author_id}`:
+  basic information, local avatar and per-category author counters.
+  Authors list searches name/account or exact numeric ID.
+- `GET /api/library/tags?limit=30&q=...`: original/translated name substring
+  search; ascending local ID paging via `after_id=next_cursor`, including
+  unused tags (works=0). Counts use only the selected page of tags, not a
+  global popularity sort over all tag relations.
+- `GET /api/library/stats`: overview (work types/status, unique archived
+  chapter and standalone counts by type, author, tag, series and version
+  counts); background cache TTL 5 minutes. No file-table scan.
+- `GET /api/library/stats/storage`: independent background cache TTL 30
+  minutes; a single file-table aggregation splits total/current/historical
+  registered file counts and original byte sizes. It is NOT actual physical
+  disk usage, compression savings or file integrity. No file walks.
+  Both statistics APIs return 503 + Retry-After on a cold cache, then
+  `measured_at` and `stale` when a snapshot exists. One refresh at a time
+  per API process across both categories, 120s client query deadline,
+  retry delay after failure, stale snapshot retained. No automatic query
+  at application startup and no forced refresh endpoint.
+- All lists use one lookahead row to suppress false next cursors on exact
+  page boundaries. Results are live keyset pages, not a frozen snapshot.
+
+The new contract is intentionally not the V9 frontend contract. Frontend
+adaptation and real MySQL EXPLAIN/latency tests are required before cutover.
+Text substring searches may scan many rows; no new full-text index or DDL.
+Large media streaming (including range requests) remains a separate gate.
