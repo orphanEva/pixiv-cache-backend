@@ -12,11 +12,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import and_, select, tuple_
 from app.core.errors import PixivAuthenticationError, PixivAuthenticationUnavailableError, PixivAuthError, PixivRemoteError, PixivUnavailableError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
-from app.models.v10 import Author, SyncSubscription, Work
+from app.models.v10 import Author, SyncSubscription, Work, WorkVersion
 from app.queues.v10_archive_dispatch import SyncControl, positive_id
 from app.repositories.v10_archive import ArchiveRepository, V10Conflict, namespace, now
 from app.repositories.v10_subscriptions import SubscriptionRepository
@@ -26,6 +26,7 @@ import logging
 
 logger=logging.getLogger(__name__)
 from app.services.v10_series_sync import SeriesSyncService, SERIES_TYPES
+from app.services.v10_sync_frontier import (scope_for, load_frontiers, start_lane, valid_plan, advance, timestamp)
 
 SUPPORTED = ('author', 'bookmarks', 'followed_authors')
 
@@ -89,7 +90,7 @@ class SyncService:
     def _signature(row):
         return (row.type, row.target_id, row.restrict_mode, row.enabled,
                 row.include_novel, row.include_illust, row.expand_series, row.account_id,
-                row.interval_seconds,row.related_discovery_state, deepcopy(row.scan_state_json))
+                row.interval_seconds,row.related_discovery_state, deepcopy(row.frontier_json),deepcopy(row.scan_state_json))
 
     async def _load(self, sid):
         async with self.sessions() as session:
@@ -125,15 +126,16 @@ class SyncService:
                     lanes.append(name)
         return lanes
 
-    def _state(self, row):
+    def _state(self, row, scope):
         saved = row.scan_state_json
-        if isinstance(saved, dict) and saved.get('v10_author_sync') == 1:
+        if isinstance(saved, dict) and saved.get('v10_author_sync') in (1,2):
             if saved.get('account') != self.account:
                 raise PixivAuthenticationError('Cursor belongs to another account')
-            return deepcopy(saved)
-        # Legacy cursors were formatted for the V9 graph. Restart safely,
-        # keeping migrated preferences; existing archives are not re-downloaded.
-        return dict(v10_author_sync=1, account=self.account, lanes={}, rotation=0)
+            if saved.get('v10_author_sync')==2 and saved.get('scope')==scope:
+                return deepcopy(saved)
+        # V9/V10-v1 cursors cannot prove the head was collected. Restart from
+        # page one, retaining all durable work, subscription and discovery data.
+        return dict(v10_author_sync=2, account=self.account, scope=scope, lanes={}, rotation=0)
 
     @staticmethod
     def _next_cursor(cursor, previous, *, uid, restrict, lane):
@@ -201,8 +203,18 @@ class SyncService:
         if await self.control.paused():
             return SyncStep('paused')
         await self._identity()
-        state = self._state(row)
+        scope = scope_for(row,self.account,discovery)
+        frontiers=load_frontiers(row.frontier_json,scope)
+        state = self._state(row,scope)
         lanes = self._lanes(row, discovery)
+        # A disk-gated lane may be deferred for days. Do not starve an already
+        # completed independent lane (e.g. novels) while waiting for images.
+        clock=now()
+        for name in lanes:
+            progress=state['lanes'].get(name,{})
+            completed=timestamp(progress.get('completed_at'),clock)
+            if progress.get('done') and completed and name!='related_following' and clock-completed>=timedelta(seconds=row.interval_seconds):
+                state['lanes'].pop(name,None)
         active = [lane for lane in lanes if not state['lanes'].get(lane, {}).get('done')]
         if not active:
             persisted = await self._checkpoint(sid, lease, signature, None, complete=True)
@@ -226,7 +238,7 @@ class SyncService:
             if result.outcome != 'updated':
                 persisted=await self._checkpoint(sid,lease,signature,state,deferred=True)
                 return SyncStep('deferred' if persisted else 'paused',lane,reason=result.outcome)
-            state['lanes'][lane]=dict(cursor=None,done=True)
+            state['lanes'][lane]=dict(cursor=None,done=True,completed_at=now().isoformat())
             persisted=await self._checkpoint(sid,lease,signature,state,
                 complete=all(state['lanes'].get(k,{}).get('done') for k in lanes))
             return SyncStep('page' if persisted else 'paused',lane,1 if persisted else 0)
@@ -245,10 +257,17 @@ class SyncService:
             if await self.control.paused():
                 return SyncStep('paused', lane)
             await self._identity()
-            state['lanes'][lane] = dict(cursor=nxt, done=nxt is None)
+            state['lanes'][lane] = dict(cursor=nxt, done=nxt is None,completed_at=now().isoformat() if nxt is None else None)
             persisted = await self._checkpoint(sid, lease, signature, state, lane=lane, authors=ids,
                                    complete=all(state['lanes'].get(k,{}).get('done') for k in lanes))
             return SyncStep('page' if persisted else 'paused', lane, len(ids) if persisted else 0)
+        plan=lane_state.get('plan')
+        if not valid_plan(plan,now()):
+            # An invalid/missing plan on a resumed cursor cannot seed a frontier.
+            force_full=cursor is not None or bool(lane_state)
+            cursor=None
+            lane_state={}
+            plan=start_lane(None if force_full else frontiers.get(lane),now())
         own = lane.startswith('own_')
         novel = lane.endswith('_novel')
         fetch = (self.client.discover_author_novels if novel else self.client.discover_author_illusts) if own else (
@@ -258,8 +277,8 @@ class SyncService:
         await self._identity()
         if await self.control.paused():
             return SyncStep('paused', lane)
-        if len(page.items) > 1000:
-            raise ValueError('Unexpectedly large Pixiv page')
+        if len(page.items) > 1000 or not page.valid_for_frontier or (nxt is not None and not page.items):
+            raise ValueError('Incomplete or invalid Pixiv discovery page')
         # Persist evidence before queue publication so the worker can resolve
         # its author. Replays are idempotent, no work/source rows are invented.
         evidence = {}
@@ -271,6 +290,14 @@ class SyncService:
                 raise ValueError('Author work page contains another owner')
             positive_id(item.pixiv_id)
             evidence[aid] = item.author_name or ''
+        ordered_ids=[positive_id(i.pixiv_id) for i in page.items]
+        # Offset pages can shift while admission is blocked. Never reuse
+        # partial acceptance against a different page/cursor; restart this
+        # lane from the head, not from a later offset.
+        if 'pending_page' in lane_state and (lane_state['pending_page']!=ordered_ids or lane_state.get('pending_next')!=nxt):
+            state['lanes'][lane]=dict(cursor=None,done=False,plan=start_lane(None,now()))
+            persisted=await self._checkpoint(sid,lease,signature,state,deferred=True)
+            return SyncStep('deferred' if persisted else 'paused',lane,reason='page_changed_restart')
         reason = None if own else ('direct_bookmark' if row.type == 'bookmarks' else 'related_bookmark')
         async with self.sessions() as session:
             current = await self._row(session, sid, lock=True)
@@ -289,8 +316,23 @@ class SyncService:
                     await SeriesRepository(session).subscribe(kind,target,account_id=self.account,
                         interval_seconds=max(60,row.interval_seconds),direct_evidence=True)
             identities = [(namespace(i.work_type), str(i.pixiv_id)) for i in page.items]
-            existing = set((await session.execute(select(Work.work_kind, Work.pixiv_id).where(
-                tuple_(Work.work_kind, Work.pixiv_id).in_(identities)))).all()) if identities else set()
+            stmt=select(Work.work_kind,Work.pixiv_id,Work.status,Work.type,Work.author_id).where(
+                tuple_(Work.work_kind,Work.pixiv_id).in_(identities))
+            existing_rows=(await session.execute(stmt)).all() if identities else []
+            existing={(r.work_kind,r.pixiv_id) for r in existing_rows}
+            # Only previously observed anchor items with intact current-version
+            # registration may skip Redis in incremental runs. Full scans still
+            # hand off every work for local verification/compression.
+            known_active={}
+            if plan['mode']=='incremental' and identities:
+                anchor_ids=set(plan['anchor'])
+                eligible={(r.work_kind,r.pixiv_id) for r in existing_rows if r.status=='active' and r.pixiv_id in anchor_ids}
+                if eligible:
+                    confirmed=(await session.execute(select(Work.work_kind,Work.pixiv_id,Work.type,Work.author_id)
+                        .join(WorkVersion,and_(WorkVersion.work_id==Work.id,WorkVersion.version_num==Work.current_version_no,
+                                              WorkVersion.version_token==Work.version_token))
+                        .where(Work.status=='active',tuple_(Work.work_kind,Work.pixiv_id).in_(sorted(eligible))))).all()
+                    known_active={(r.work_kind,r.pixiv_id):(r.type,r.author_id) for r in confirmed}
             sources = dict((await session.execute(select(Author.id, Author.discovery_type).where(
                 Author.id.in_(list(evidence))))).all()) if evidence else {}
             await self._guard(lease)
@@ -312,6 +354,9 @@ class SyncService:
             if identity in accepted_keys:
                 continue
             aid = positive_id(item.author_id if item.author_id is not None else uid)
+            if known_active.get((namespace(item.work_type),str(item.pixiv_id)))==(item.work_type.value,aid):
+                accepted_keys.add(identity)
+                continue
             if (namespace(item.work_type), str(item.pixiv_id)) not in existing:
                 decision = self.disk.check(self.archive_root, work_type=item.work_type.value, discovery_type=sources[aid])
                 if not decision.allowed:
@@ -326,15 +371,23 @@ class SyncService:
             accepted += 1
             accepted_keys.add(identity)
         if deferred:
-            state['lanes'][lane] = dict(cursor=cursor, done=False, accepted=sorted(accepted_keys))
+            state['lanes'][lane] = dict(cursor=cursor, done=False, accepted=sorted(accepted_keys),plan=plan,pending_page=ordered_ids,pending_next=nxt)
             persisted = await self._checkpoint(sid, lease, signature, state, deferred=True)
             return SyncStep('deferred' if persisted else 'paused', lane, accepted, deferred)
-        state['lanes'][lane] = dict(cursor=nxt, done=nxt is None)
-        complete = all(state['lanes'].get(k,{}).get('done') for k in lanes)
-        persisted = await self._checkpoint(sid, lease, signature, state, complete=complete)
-        return SyncStep('page' if persisted else 'paused', lane, accepted)
+        plan,entry=advance(plan,ordered_ids,next_cursor=nxt,clock=now())
+        finished=entry is not None
+        state['lanes'][lane]=dict(cursor=None if finished else nxt,done=finished,plan=plan,
+                                  completed_at=entry['completed_at'] if finished else None)
+        complete=all(state['lanes'].get(k,{}).get('done') for k in lanes)
+        frontier=None
+        if finished:
+            frontiers[lane]=entry
+            frontier=dict(v10_work_frontier=1,scope=scope,lanes=frontiers)
+        persisted=await self._checkpoint(sid,lease,signature,state,complete=complete,frontier=frontier)
+        return SyncStep('page' if persisted else 'paused',lane,accepted,
+                        'incremental_boundary' if persisted and finished and nxt is not None else None)
 
-    async def _checkpoint(self, sid, lease, signature, state, *, lane=None, authors=(), complete=False, deferred=False):
+    async def _checkpoint(self, sid, lease, signature, state, *, lane=None, authors=(), complete=False, deferred=False, frontier=None):
         async with self.sessions() as session:
             row = await self._row(session, sid, lock=True)
             if row is None or self._signature(row) != signature:
@@ -352,6 +405,8 @@ class SyncService:
             row.last_run_at = now()
             row.last_error = None
             row.scan_state_json = None if complete else state
+            if frontier is not None:
+                row.frontier_json=frontier
             if complete:
                 row.last_success_at = now()
                 row.next_run_at = now() + timedelta(seconds=row.interval_seconds)

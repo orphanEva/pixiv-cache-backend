@@ -308,3 +308,208 @@ async def test_profile_lane_is_independent(sys):
     assert profiles.calls==[20]
     assert (await read(sys,aid)).scan_state_json['lanes']['profile']['done']
     assert not sys.client.calls
+
+
+async def only_novels(sys, sid):
+    async with sys.sessions() as s:
+        r=await s.get(SyncSubscription,sid)
+        r.include_illust=False
+        await s.commit()
+
+
+def install_bookmark_pages(sys, ids, *, page_size=20):
+    """A bookmark cursor advances in bookmark order, never by Pixiv work ID."""
+    async def fetch(uid, restrict, cursor):
+        offset=0 if cursor is None else 10000-cursor['max_bookmark_id']
+        sys.client.calls.append(('bookmark_novel',uid,restrict,cursor))
+        nxt=offset+page_size
+        return DiscoveryPage(items=[item(wid,99) for wid in ids[offset:nxt]],
+                             next_params={'max_bookmark_id':10000-nxt} if nxt<len(ids) else None)
+    sys.client.discover_bookmark_novels=fetch
+
+
+async def finish_scan(sys,sid):
+    results=[]
+    for _ in range(50):
+        results.append(await sys.service.step(sid))
+        if (await read(sys,sid)).scan_state_json is None:
+            return results
+    raise AssertionError('Scan did not finish')
+
+
+async def drain(sys):
+    ids=[]
+    while claim:=await sys.queue.claim():
+        ids.append(claim.pixiv_id)
+        assert await sys.queue.finish(claim)
+    return ids
+
+
+async def test_incremental_ordered_overlap_and_periodic_full(sys):
+    from datetime import timedelta
+    from app.repositories.v10_archive import now
+    sid=await sub(sys,'bookmarks',restrict='private')
+    await only_novels(sys,sid)
+    await sys.control.set_paused(False)
+    baseline=list(range(100,280))
+    install_bookmark_pages(sys,baseline)
+    assert len(await finish_scan(sys,sid))==9
+    assert await drain(sys)==baseline
+    base=(await read(sys,sid)).frontier_json['lanes']['bookmark_novel']
+    assert base['head']==[str(x) for x in baseline[:60]]
+    assert base['last_mode']=='full' and base['pages']==9
+    # A NEW bookmark can be for a much older work ID. Match on ORDER, not ID.
+    install_bookmark_pages(sys,[3,4]+baseline)
+    sys.client.calls.clear()
+    result=await finish_scan(sys,sid)
+    assert len(result)==4 and result[-1].reason=='incremental_boundary'
+    assert (await drain(sys))[:2]==[3,4]
+    frontier=(await read(sys,sid)).frontier_json['lanes']['bookmark_novel']
+    assert frontier['last_full_at']==base['last_full_at']
+    assert frontier['head'][:2]==['3','4'] and frontier['last_mode']=='incremental'
+    # Removing an anchor breaks the exact overlap. No early termination.
+    changed=[3,4]+baseline[1:]
+    install_bookmark_pages(sys,changed)
+    result=await finish_scan(sys,sid)
+    assert len(result)==10 and result[-1].reason is None
+    assert set(await drain(sys))==set(changed)
+    # Seven-day sweep reaches a late insertion that the overlap cannot see.
+    async with sys.sessions() as s:
+        row=await s.get(SyncSubscription,sid)
+        value=dict(row.frontier_json)
+        lane=dict(value['lanes']['bookmark_novel'])
+        lane['last_full_at']=(now()-timedelta(days=8)).isoformat()
+        value['lanes']={'bookmark_novel':lane};row.frontier_json=value
+        await s.commit()
+    changed.insert(150,5)
+    install_bookmark_pages(sys,changed)
+    assert len(await finish_scan(sys,sid))==10
+    assert 5 in await drain(sys)
+    assert (await read(sys,sid)).frontier_json['lanes']['bookmark_novel']['last_mode']=='full'
+
+
+async def test_incremental_partial_page_never_advances_boundary(sys):
+    sid=await sub(sys,'bookmarks')
+    await only_novels(sys,sid)
+    await sys.control.set_paused(False)
+    baseline=list(range(100,200))
+    install_bookmark_pages(sys,baseline)
+    await finish_scan(sys,sid);await drain(sys)
+    old=(await read(sys,sid)).frontier_json
+    sys.queue.max_pending=1
+    install_bookmark_pages(sys,[2]+baseline)
+    result=await sys.service.step(sid)
+    assert result.reason=='full'
+    saved=await read(sys,sid)
+    assert saved.frontier_json==old
+    progress=saved.scan_state_json['lanes']['bookmark_novel']
+    assert progress['plan']['pages']==0 and progress['plan']['head']==[]
+    assert progress['accepted']==['novel:2']
+    assert await drain(sys)==[2]
+    # Change the content while the first page was waiting for admission.
+    install_bookmark_pages(sys,[1,2]+baseline)
+    assert (await sys.service.step(sid)).reason=='page_changed_restart'
+    saved=await read(sys,sid)
+    assert saved.frontier_json==old and saved.scan_state_json['lanes']['bookmark_novel']['plan']['mode']=='full'
+    assert saved.scan_state_json['lanes']['bookmark_novel']['cursor'] is None
+    sys.queue.max_pending=10000
+    await finish_scan(sys,sid)
+    assert (await drain(sys))[:2]==[1,2]
+
+
+async def test_policy_change_restarts_and_invalid_page_keeps_frontier(sys):
+    sid=await sub(sys,'bookmarks')
+    await only_novels(sys,sid)
+    await sys.control.set_paused(False)
+    install_bookmark_pages(sys,list(range(100,220)))
+    await finish_scan(sys,sid);await drain(sys)
+    old=(await read(sys,sid)).frontier_json
+    await sys.service.step(sid)
+    # Continue from a nonzero cursor only with the original policy.
+    assert (await read(sys,sid)).scan_state_json['lanes']['bookmark_novel']['cursor']
+    async with sys.sessions() as s:
+        row=await s.get(SyncSubscription,sid)
+        row.expand_series=True
+        await s.commit()
+    sys.client.calls.clear()
+    await sys.service.step(sid)
+    assert sys.client.calls[0][-1] is None
+    progress=(await read(sys,sid)).scan_state_json['lanes']['bookmark_novel']
+    assert progress['plan']['mode']=='full' and progress['plan']['pages']==1
+    async def broken(*args):
+        return DiscoveryPage(items=[],valid_for_frontier=False)
+    sys.client.discover_bookmark_novels=broken
+    state=(await read(sys,sid)).scan_state_json
+    with pytest.raises(ValueError,match='invalid Pixiv'):
+        await sys.service.step(sid)
+    row=await read(sys,sid)
+    assert row.frontier_json==old and row.scan_state_json==state
+
+
+async def test_gated_images_do_not_starve_later_novel_cycle(sys,monkeypatch):
+    from datetime import timedelta
+    from app.repositories.v10_archive import now
+    import app.services.v10_sync as module
+    aid=await author(sys,30,'related_follow')
+    await sys.control.set_paused(False)
+    sys.client.own=[item(200,30)]
+    sys.service.disk=DiskAdmissionPolicy(secondary_image_min_free_bytes=3,all_image_min_free_bytes=2,all_archive_min_free_bytes=1)
+    await sys.service.step(aid)
+    assert (await sys.service.step(aid)).reason=='secondary_images_not_ready'
+    await drain(sys)
+    row=await read(sys,aid)
+    assert row.frontier_json['lanes']['own_novel']['head']==['200']
+    later=now()+timedelta(days=2)
+    monkeypatch.setattr(module,'now',lambda:later)
+    sys.client.own=[item(201,30),item(200,30)]
+    # Image lane remains blocked; novels become due independently.
+    for _ in range(3):
+        if (await sys.service.step(aid)).lane=='own_novel':
+            break
+    else:pytest.fail('Novel lane starved')
+    assert 201 in await drain(sys)
+    row=await read(sys,aid)
+    assert row.frontier_json['lanes']['own_novel']['head']==['201','200']
+    assert row.scan_state_json is not None
+
+
+async def test_incremental_skips_only_active_registered_anchor_jobs(sys):
+    from app.models.v10 import Work
+    from app.repositories.v10_archive import ArchiveRepository, RegisteredFile
+    from app.schemas.pixiv import RemoteSnapshot
+    sid=await sub(sys,'bookmarks')
+    await only_novels(sys,sid)
+    await sys.control.set_paused(False)
+    baseline=list(range(100,200))
+    install_bookmark_pages(sys,baseline)
+    await finish_scan(sys,sid);await drain(sys)
+    async with sys.sessions() as s:
+        for wid in (100,101):
+            folder=sys.service.archive_root/'novel'/str(wid)/'versions'/'1'
+            snap=RemoteSnapshot(pixiv_id=wid,work_type=WorkType.NOVEL,
+                                author_id=99,title='test',version_token='a'*64)
+            work,_=await ArchiveRepository(s).register_version(snap,expected_version=None,
+                storage_path=str(folder),files=[RegisteredFile(0,'novel_txt','novel.txt',1,'b'*64)])
+            if wid==101:work.status='unavailable'
+        # A DB identity alone does NOT qualify if the current version is missing.
+        s.add(Work(work_kind='novel',type='novel',pixiv_id='102',author_id='99',
+                   title='bad pointer',version_token='c'*64,current_version_no=1))
+        await s.commit()
+    install_bookmark_pages(sys,[1]+baseline)
+    result=await finish_scan(sys,sid)
+    assert result[-1].reason=='incremental_boundary'
+    queued=await drain(sys)
+    assert 100 not in queued and {1,101,102}.issubset(queued)
+    # An expired full scan re-enqueues even the active known item for local
+    # registered-file/compression verification.
+    from datetime import timedelta
+    from app.repositories.v10_archive import now
+    async with sys.sessions() as s:
+        r=await s.get(SyncSubscription,sid)
+        from copy import deepcopy
+        frontier=deepcopy(r.frontier_json)
+        frontier['lanes']['bookmark_novel']['last_full_at']=(now()-timedelta(days=8)).isoformat()
+        r.frontier_json=frontier
+        await s.commit()
+    await finish_scan(sys,sid)
+    assert 100 in await drain(sys)

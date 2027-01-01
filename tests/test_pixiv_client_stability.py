@@ -127,3 +127,14 @@ async def test_discovery_page_maps_remote_work_types_and_pagination(monkeypatch)
         (3, WorkType.UGOIRA),
     ]
     assert page.next_params == {"offset": "30"}
+
+
+@pytest.mark.asyncio
+async def test_v10_discovery_evidence_rejects_missing_or_partial_envelope():
+    from app.models.work import WorkType
+    client=PixivPyClient()
+    for payload in ({'next_url':None}, {'novels':[]}, {'novels':[{},{'id':1}],'next_url':None}):
+        page=await client._discovery_page(payload,'novels',WorkType.NOVEL)
+        assert not page.valid_for_frontier
+    page=await client._discovery_page({'novels':[],'next_url':None},'novels',WorkType.NOVEL)
+    assert page.valid_for_frontier and page.items==[]

@@ -67,3 +67,22 @@ See V10_DEPLOYMENT.md for the API contract. Frontend, real MySQL performance,
 large streaming media and the remaining sync/repair work are pending.
 
 Checkpoint 11 selected V10 + legacy adapter regression: 136 passed, 1 real-codec test skipped. SQLite/fake Redis; production MySQL performance unverified.
+
+### Checkpoint 12: incremental work discovery
+
+Per-scope, per-lane ordered frontier (60 IDs, 16 minimum), with a seven-day
+end-to-end sweep. First V10 scans replay complete archives into the normal
+local verification/compression handoff; no trusted imported V9 frontier.
+Incremental mode accepts the whole boundary page, matches all previous IDs
+in contiguous observed order across page breaks, and only skips queue
+publication for matching active, current-version-registered anchor works.
+Malformed envelopes, changed scope, expired or lost plans and mutable partial
+pages fail closed or restart from the head. Partial acceptance never commits
+a new frontier; completed lane frontier commits independently, and a gated
+image lane no longer starves periodic novel updates. Following/series scans
+remain full. Remote offset mutation or unseen changes behind the ordered
+boundary cannot be ruled out, and periodic sweeps provide eventual recovery
+when remote service and local policies allow. No schema, Redis layout,
+production files, or deployment changes. See V10_DEPLOYMENT.md.
+
+Checkpoint 12 selected V10 + legacy adapter regression: 144 passed, 1 real-codec test skipped; no live Pixiv or production MySQL/Redis requests.

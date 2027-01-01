@@ -883,11 +883,16 @@ class PixivPyClient(PixivClient):
         data = to_dict(result)
         if not isinstance(data, dict):
             raise PixivRemoteError("Pixiv discovery response is not an object")
+        valid_for_frontier=(isinstance(data.get(collection_name),list) and "next_url" in data
+                            and (data["next_url"] is None or isinstance(data["next_url"],str)))
         raw_items = data.get(collection_name) or []
         items: list[DiscoveredWork] = []
         for raw in raw_items:
             if not isinstance(raw, dict) or raw.get("id") is None:
+                valid_for_frontier=False
                 continue
+            if isinstance(raw["id"],bool) or not str(raw["id"]).isascii() or not str(raw["id"]).isdigit() or int(raw["id"])<=0:
+                valid_for_frontier=False
             work_type = default_type
             if default_type != WorkType.NOVEL:
                 raw_type = str(raw.get("type") or "illust")
@@ -916,4 +921,6 @@ class PixivPyClient(PixivClient):
         next_params = None
         if next_url:
             next_params = self.api.parse_qs(next_url)
-        return DiscoveryPage(items=items, next_params=next_params)
+        if next_url and not next_params:
+            valid_for_frontier=False
+        return DiscoveryPage(items=items, next_params=next_params,valid_for_frontier=valid_for_frontier)

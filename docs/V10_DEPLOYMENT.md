@@ -209,3 +209,51 @@ The new contract is intentionally not the V9 frontend contract. Frontend
 adaptation and real MySQL EXPLAIN/latency tests are required before cutover.
 Text substring searches may scan many rows; no new full-text index or DDL.
 Large media streaming (including range requests) remains a separate gate.
+
+## Incremental work discovery (checkpoint 12)
+
+The first V10 pass of an author-work or bookmark lane is still an end-to-end
+scan. Imported V9 frontiers and older V10 partial-scan state are not trusted
+as V10 overlap evidence. This deliberately replays local archives and feeds
+the compression queue without downloading complete existing works again.
+No change to the V10 DDL; the existing `frontier_json` contains a versioned
+scope (primary account, source type, target, visibility, enabled categories,
+series expansion and author discovery class) and per-lane entries:
+
+- Head: at most 60 distinct IDs in observed order, not an ID maximum or set.
+- Last successful end-to-end scan time, most recent lane completion time,
+  completion mode and number of accepted pages.
+- An incremental scan can stop only after the complete previous ordered head
+  matches contiguously (at least 16 IDs), including across page boundaries.
+  Missing/invalid/too-small/expired anchors or changed scope require full
+  traversal. For bookmark order, newly bookmarked old work IDs are accepted.
+- Every page, including the boundary page, must be fully processed before
+  the next cursor or frontier is committed. During retry, a changed pending
+  page or next cursor restarts the lane in full mode. The existing active
+  queue and SQL evidence/lease checks still apply. No new Redis keys.
+- For incremental runs only, previously observed anchor IDs may bypass
+  Redis if the current SQL work is active, its current version/token
+  registration is valid, and type/author still match discovery. This is
+  not filesystem verification. Missing/nonactive/inconsistent/new IDs
+  still use normal admission. Full scans hand off every item for existing
+  local verification/compression; periodic primary rechecks remain separate.
+- A full scan is due after seven days (or earlier if matching fails);
+  overdue resumed incremental plans restart full. If a separate lane is
+  deferred by disk/queue admission for longer than the subscription
+  interval, completed due lanes may run again independently. The completed
+  lane frontier is committed without waiting for a blocked sibling.
+- The primary following list and one-time author following discovery
+  still traverse their full lists. Series/followed-series sync is unchanged.
+  Never infer unfollow/unbookmark/deletion from missing list items.
+
+This is a bounded optimization, not a snapshot protocol: a list can change
+behind the anchor or while offset paging is in progress. Such changes may
+only be seen on a later complete traversal. Seven days is the normal full
+scan due interval, not a hard availability guarantee when remote lists,
+queues, disk capacity or authentication are blocked. Actual Pixiv ordering,
+API envelope semantics and performance on live accounts remain unverified;
+malformed/missing collection and pagination evidence does not seed a
+frontier. The default endpoint adapter now reports this validation bit
+without changing V9's queue/scan algorithm. Redis reset after starting V10
+must not be treated as proof of completed handoffs; arrange full rescan
+before relying on SQL frontiers. No new API or automatic production changes.

@@ -95,6 +95,9 @@ class DiscoveredWork(BaseModel):
 
 
 class DiscoveryPage(BaseModel):
+    # V10 will not update a frontier from a malformed/truncated API envelope.
+    # V9 callers retain their existing parsing behavior.
+    valid_for_frontier: bool = True
     items: list[DiscoveredWork] = Field(default_factory=list)
     next_params: dict | None = None
 
