@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 
-from sqlalchemy import delete, select, text, update, case
+from sqlalchemy import delete, select, text, update, case, func
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -161,11 +161,23 @@ class ArchiveRepository:
             self.session.add(s)
             await self.session.flush()
             await self._adjust_count(work.author_id, series_type + '_series', 1)
+        elif s.author_id != work.author_id:
+            raise V10Conflict('Series owner conflicts with work owner')
         values = dict(series_id=s.id, pixiv_work_id=work.pixiv_id, work_id=work.id, series_order=snap.series_order, status='archived', last_error=None)
         updates = dict(work_id=work.id,status='archived',last_error=None)
         if snap.series_order is not None:
-            updates['series_order'] = snap.series_order
+            updates['series_order'] = func.coalesce(SeriesMember.series_order, snap.series_order)
         await self.session.execute(upsert(self.session, SeriesMember, values, ['series_id','pixiv_work_id'], updates))
+
+    async def _link_discovered_members(self, work):
+        """A series listing may know membership when work detail omits it."""
+        if work.type not in ('novel','illust','manga'):
+            return
+        kind = 'novel' if work.work_kind == 'novel' else 'manga'
+        series_ids = select(Series.id).where(Series.type==kind,Series.author_id==work.author_id)
+        await self.session.execute(update(SeriesMember).where(
+            SeriesMember.series_id.in_(series_ids),SeriesMember.pixiv_work_id==work.pixiv_id
+        ).values(work_id=work.id,status='archived',last_error=None))
 
     async def register_version(self, snapshot: RemoteSnapshot, *, expected_version: int | None, storage_path: str, files: list[RegisteredFile]):
         """Register an already-published immutable version; caller commits.
@@ -222,6 +234,7 @@ class ArchiveRepository:
             await self._adjust_count(author_id, kind, 1)
         await self._tags(work.id, snapshot.tags)
         await self._series(work, snapshot)
+        await self._link_discovered_members(work)
         await self.session.flush()
         return work, version
 
@@ -244,6 +257,7 @@ class ArchiveRepository:
         work.x_restrict = snapshot.x_restrict
         work.is_ai = snapshot.is_ai
         await self._series(work, snapshot)
+        await self._link_discovered_members(work)
         await self.session.flush()
 
     async def mark_status(self, kind, pixiv_id, *, expected_version, status, reason):

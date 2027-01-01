@@ -95,3 +95,12 @@ class DiscoveredWork(BaseModel):
 class DiscoveryPage(BaseModel):
     items: list[DiscoveredWork] = Field(default_factory=list)
     next_params: dict | None = None
+
+
+class AuthorProfile(BaseModel):
+    """Transient validated response. Avatar URL is never stored in MySQL."""
+    pixiv_id: int = Field(gt=0)
+    name: str
+    account: str | None = None
+    description: str | None = None
+    avatar_url: str | None = None

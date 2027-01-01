@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from app.schemas.pixiv import DiscoveryPage, RemoteSnapshot
+from app.schemas.pixiv import DiscoveryPage, RemoteSnapshot, AuthorProfile
 from app.models.work import WorkType
 
 
@@ -32,6 +32,9 @@ class PixivClient(ABC):
         raise NotImplementedError
 
     async def discover_followed_series(self, series_type: str = 'novel') -> list[dict]:
+        raise NotImplementedError
+
+    async def get_author_profile(self, user_id: int) -> AuthorProfile:
         raise NotImplementedError
 
     async def discover_followed_authors(

@@ -262,3 +262,49 @@ def test_cursor_scope_and_progress():
         nxt({'max_bookmark_id':50,'restrict':'public'},None,uid=10,restrict='private',lane='bookmark_novel')
     with pytest.raises(ValueError):
         nxt({'offset':2,'req_auth':False},None,uid=10,restrict='public',lane='own_novel')
+
+
+async def test_main_bookmark_series_expansion_and_scheduler_routing(sys):
+    source=await sub(sys,'bookmarks')
+    async with sys.sessions() as s:
+        row=await s.get(SyncSubscription,source)
+        row.expand_series=True
+        await s.commit()
+    novel=item(123,99)
+    novel.series_id='456'
+    novel.series_type='novel'
+    sys.client.bookmarks=[novel]
+    await sys.control.set_paused(False)
+    assert (await sys.service.step(source)).lane=='bookmark_novel'
+    async with sys.sessions() as s:
+        r=(await s.scalars(select(SyncSubscription).where(SyncSubscription.type=='novel_series'))).one()
+        sid=r.id
+        assert r.target_id=='456' and r.frontier_json['v10_direct_series_account']=='10'
+    assert sid in await sys.service.due()
+    async def series_detail(pixiv_id):
+        return dict(series_id=pixiv_id,series_type='novel',title='s',caption=None,
+                    author_id='99',author_name='a',published_total=1,
+                    works=[dict(id=123,kind='novel',order=1)])
+    sys.client.discover_novel_series=series_detail
+    assert (await sys.service.step(sid)).outcome=='discovered'
+    result=await sys.service.step(sid)
+    assert result.outcome=='complete' and result.lane=='series'
+    # Same work from main bookmark and series: one active queue identity.
+    assert (await sys.queue.status())['queued']==1
+
+
+async def test_profile_lane_is_independent(sys):
+    aid=await author(sys,20,'direct_bookmark')
+    await sys.control.set_paused(False)
+    from types import SimpleNamespace
+    class Profiles:
+        calls=[]
+        async def refresh(self,id):
+            self.calls.append(id)
+            return SimpleNamespace(outcome='updated')
+    profiles=Profiles()
+    sys.service.profiles=profiles
+    assert (await sys.service.step(aid)).lane=='profile'
+    assert profiles.calls==[20]
+    assert (await read(sys,aid)).scan_state_json['lanes']['profile']['done']
+    assert not sys.client.calls

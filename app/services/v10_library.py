@@ -9,6 +9,9 @@ from pathlib import Path
 import time
 from app.core.security import cache_read_allowed
 from app.repositories.v10_library import LibraryRepository
+from app.models.v10 import Author
+from app.storage.v10_avatar import AvatarStorage
+from app.queues.v10_archive_dispatch import positive_id
 from app.storage.transparent_storage import Asset, TransparentStorage
 
 
@@ -92,7 +95,22 @@ class LibraryService:
     async def authors(self,**filters):
         async with self.session_factory() as s:
             authors=await LibraryRepository(s).authors(**filters)
-            return [dict(id=a.id,name=a.name,account=a.account,description=a.description,discovery_type=a.discovery_type,counts={k:getattr(a,f'local_{k}_count') for k in ('novel','illust','manga','ugoira','novel_series','manga_series')}) for a in authors]
+            return [dict(id=a.id,name=a.name,account=a.account,description=a.description,avatar_url=f'/api/library/authors/{a.id}/avatar' if a.avatar_path else None,discovery_type=a.discovery_type,counts={k:getattr(a,f'local_{k}_count') for k in ('novel','illust','manga','ugoira','novel_series','manga_series')}) for a in authors]
+
+    async def author_avatar(self, author_id):
+        try:
+            aid=positive_id(author_id)
+        except ValueError as exc:
+            raise FileNotFoundError('Author unavailable') from exc
+        async with self.session_factory() as s:
+            author=await s.get(Author,aid)
+            if author is None or not author.avatar_path:
+                raise FileNotFoundError('Avatar unavailable')
+            path=author.avatar_path
+        try:
+            return await asyncio.to_thread(AvatarStorage(self.storage.root).read,aid,path)
+        except (OSError,ValueError) as exc:
+            raise FileNotFoundError('Avatar unavailable') from exc
 
     async def detail(self,kind,pixiv_id,*,version_no=None):
         async with self.session_factory() as s:

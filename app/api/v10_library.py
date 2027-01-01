@@ -35,6 +35,14 @@ def make_library_router(service: LibraryService, api_key: str):
         items=await service.authors(before_id=before_id,limit=limit,search=q)
         return {'items':items,'next_cursor':items[-1]['id'] if len(items)==limit else None}
 
+    @router.get('/api/library/authors/{author_id}/avatar')
+    async def avatar(author_id:str):
+        try:
+            data,content_type=await service.author_avatar(author_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404,'Avatar not available') from exc
+        return Response(data,media_type=content_type,headers={'Cache-Control':'private, max-age=300','X-Content-Type-Options':'nosniff'})
+
     @router.get('/api/library/works/{kind}/{pixiv_id}')
     async def detail(kind: Namespace,pixiv_id:str,version:int|None=Query(None,ge=1)):
         result=await service.detail(kind,pixiv_id,version_no=version)

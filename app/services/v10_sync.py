@@ -13,13 +13,15 @@ from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import select, tuple_
-from app.core.errors import PixivAuthenticationError, PixivUnavailableError
+from app.core.errors import PixivAuthenticationError, PixivAuthenticationUnavailableError, PixivAuthError, PixivRemoteError, PixivUnavailableError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
 from app.models.v10 import Author, SyncSubscription, Work
 from app.queues.v10_archive_dispatch import SyncControl, positive_id
 from app.repositories.v10_archive import ArchiveRepository, V10Conflict, namespace, now
 from app.repositories.v10_subscriptions import SubscriptionRepository
+from app.repositories.v10_series import SeriesRepository
+from app.services.v10_series_sync import SeriesSyncService, SERIES_TYPES
 
 SUPPORTED = ('author', 'bookmarks', 'followed_authors')
 
@@ -34,7 +36,7 @@ class SyncStep:
 
 class SyncService:
     def __init__(self, sessions, redis, client, queue, *, main_account_id,
-                 archive_root: Path, disk_policy=None, deferred_seconds=60):
+                 archive_root: Path, disk_policy=None, deferred_seconds=60, profiles=None, series_sync=None):
         if getattr(client, 'public_only', False):
             raise ValueError('Sync needs the primary account')
         if not 1 <= deferred_seconds <= 3600:
@@ -45,6 +47,10 @@ class SyncService:
         self.archive_root = archive_root
         self.disk = disk_policy or DiskAdmissionPolicy()
         self.deferred_seconds = deferred_seconds
+        self.profiles = profiles
+        self.series_sync = series_sync or SeriesSyncService(sessions,redis,client,queue,
+            main_account_id=self.account,archive_root=archive_root,disk_policy=self.disk,
+            deferred_seconds=deferred_seconds)
 
     async def due(self, limit=100):
         if not 1 <= limit <= 1000:
@@ -54,7 +60,7 @@ class SyncService:
         async with self.sessions() as session:
             await ArchiveRepository(session).assert_schema()
             stmt = (select(SyncSubscription.id).where(SyncSubscription.enabled.is_(True),
-                    SyncSubscription.type.in_(SUPPORTED),
+                    SyncSubscription.type.in_(SUPPORTED + SERIES_TYPES),
                     (SyncSubscription.next_run_at.is_(None) | (SyncSubscription.next_run_at <= now())))
                     .order_by(SyncSubscription.next_run_at, SyncSubscription.id).limit(limit))
             return list((await session.scalars(stmt)).all())
@@ -78,8 +84,8 @@ class SyncService:
     @staticmethod
     def _signature(row):
         return (row.type, row.target_id, row.restrict_mode, row.enabled,
-                row.include_novel, row.include_illust, row.account_id,
-                row.related_discovery_state, deepcopy(row.scan_state_json))
+                row.include_novel, row.include_illust, row.expand_series, row.account_id,
+                row.interval_seconds,row.related_discovery_state, deepcopy(row.scan_state_json))
 
     async def _load(self, sid):
         async with self.sessions() as session:
@@ -97,14 +103,13 @@ class SyncService:
             source = author.discovery_type if author else None
             return row, source, self._signature(row)
 
-    @staticmethod
-    def _lanes(row, discovery):
+    def _lanes(self, row, discovery):
         if row.type == 'followed_authors':
             return ['following']
         if row.type == 'bookmarks':
             return [k for k, enabled in [('bookmark_novel', row.include_novel),
                                           ('bookmark_illust', row.include_illust)] if enabled]
-        lanes = []
+        lanes = ['profile'] if self.profiles is not None else []
         if row.related_discovery_state == 'pending' and discovery == 'direct_follow':
             lanes.append('related_following')
         for name, enabled in [('own_novel', row.include_novel), ('own_illust', row.include_illust)]:
@@ -167,6 +172,12 @@ class SyncService:
     async def step(self, sid):
         if await self.control.paused():
             return SyncStep('paused')
+        async with self.sessions() as session:
+            await ArchiveRepository(session).assert_schema()
+            typ = await session.scalar(select(SyncSubscription.type).where(SyncSubscription.id==sid))
+        if typ in SERIES_TYPES:
+            result=await self.series_sync.step(sid)
+            return SyncStep(result.outcome,'series',result.count,result.reason)
         lease = RenewingRedisLock(self.redis, f'pixiv:v10:subscription:{int(sid)}', ttl_seconds=120, wait_seconds=0)
         if not await lease.acquire():
             return SyncStep('busy')
@@ -196,6 +207,21 @@ class SyncService:
         state['rotation'] += 1
         uid = int(row.target_id) if row.type == 'author' else int(self.account)
         restrict = row.restrict_mode if row.type != 'author' else 'public'
+        if lane == 'profile':
+            try:
+                result = await self.profiles.refresh(uid)
+            except (PixivAuthError, PixivAuthenticationUnavailableError):
+                raise
+            except PixivRemoteError as exc:
+                persisted=await self._checkpoint(sid,lease,signature,state,deferred=True)
+                return SyncStep('deferred' if persisted else 'paused',lane,reason=type(exc).__name__)
+            if result.outcome != 'updated':
+                persisted=await self._checkpoint(sid,lease,signature,state,deferred=True)
+                return SyncStep('deferred' if persisted else 'paused',lane,reason=result.outcome)
+            state['lanes'][lane]=dict(cursor=None,done=True)
+            persisted=await self._checkpoint(sid,lease,signature,state,
+                complete=all(state['lanes'].get(k,{}).get('done') for k in lanes))
+            return SyncStep('page' if persisted else 'paused',lane,1 if persisted else 0)
         cursor = self._next_cursor(cursor, None, uid=uid, restrict=restrict, lane=lane)
         if await self.control.paused():
             return SyncStep('paused', lane)
@@ -248,6 +274,12 @@ class SyncService:
                     await repo.observe_author(aid, reason=reason, name=name)
                 else:
                     await repo.archive.author(aid, name=name)
+            if row.type=='bookmarks' and row.expand_series:
+                targets={(item.series_type,item.series_id) for item in page.items if item.series_id
+                    and item.series_type==('novel' if novel else 'manga')}
+                for kind,target in sorted(targets):
+                    await SeriesRepository(session).subscribe(kind,target,account_id=self.account,
+                        interval_seconds=max(60,row.interval_seconds),direct_evidence=True)
             identities = [(namespace(i.work_type), str(i.pixiv_id)) for i in page.items]
             existing = set((await session.execute(select(Work.work_kind, Work.pixiv_id).where(
                 tuple_(Work.work_kind, Work.pixiv_id).in_(identities)))).all()) if identities else set()

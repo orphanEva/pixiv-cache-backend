@@ -32,7 +32,7 @@ from app.core.errors import (
     PixivUnavailableError,
 )
 from app.models.work import WorkType
-from app.schemas.pixiv import DiscoveredWork, DiscoveryPage, RemoteSnapshot
+from app.schemas.pixiv import DiscoveredWork, DiscoveryPage, RemoteSnapshot, AuthorProfile
 
 
 logger = logging.getLogger(__name__)
@@ -766,6 +766,25 @@ class PixivPyClient(PixivClient):
         if not value:
             raise PixivAuthError("Pixiv authenticated user id is unavailable")
         return int(value)
+
+    async def get_author_profile(self, user_id: int) -> AuthorProfile:
+        """Read public basic user information; do not fetch remote statistics."""
+        if self.public_only:
+            raise PixivAuthError('Author profile sync requires primary client')
+        if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+            raise ValueError('Invalid author ID')
+        response = to_dict(await self._call(self.api.user_detail, user_id))
+        user = response.get('user') if isinstance(response, dict) else None
+        if not isinstance(user, dict) or str(user.get('id')) != str(user_id):
+            raise PixivRemoteError('Author profile identity mismatch')
+        if not isinstance(user.get('name'), str):
+            raise PixivRemoteError('Invalid author name')
+        images = user.get('profile_image_urls')
+        avatar = images.get('medium') if isinstance(images, dict) else None
+        return AuthorProfile(pixiv_id=user_id, name=user['name'][:128],
+                             account=user.get('account') if isinstance(user.get('account'), str) else None,
+                             description=user.get('comment') if isinstance(user.get('comment'), str) else None,
+                             avatar_url=avatar if isinstance(avatar, str) else None)
 
     async def discover_followed_authors(
         self, user_id: int, restrict: str, next_params: dict | None = None
