@@ -98,8 +98,9 @@ class PixivWebClient:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         rate_limiter: PixivRateLimiter | None = None,
+        settings=None,
     ) -> None:
-        self.settings = get_settings()
+        self.settings = settings if settings is not None else get_settings()
         self._session_lock = asyncio.Lock()
         self._cookie_generation = 0
         self._session_user_id: str | None = None
@@ -108,7 +109,7 @@ class PixivWebClient:
         self.cookie = ""
         self.set_cookie(cookie if cookie is not None else self.settings.pixiv_cookie)
         self._transport = transport
-        self.rate_limiter = rate_limiter or PixivRateLimiter()
+        self.rate_limiter = rate_limiter or PixivRateLimiter(settings=settings)
 
     def set_cookie(self, cookie: str | None) -> None:
         value = (cookie or "").strip()

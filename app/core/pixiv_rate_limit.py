@@ -98,8 +98,8 @@ class PixivRateLimiter:
     def __init__(self, redis_client=None, *, credential: str | None = None,
                  interval_seconds: float | None = None,
                  cooldown_seconds: float | None = None, account_id: str | None = None,
-                 auth_cooldown_seconds: float | None = None) -> None:
-        settings = get_settings()
+                 auth_cooldown_seconds: float | None = None, settings=None) -> None:
+        settings = settings if settings is not None else get_settings()
         self.redis = redis_client
         self.interval = max(0.0, float(interval_seconds if interval_seconds is not None
                                        else getattr(settings, 'pixiv_request_interval_seconds', 2.0)))

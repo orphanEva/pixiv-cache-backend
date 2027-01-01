@@ -96,16 +96,17 @@ class PixivPyClient(PixivClient):
 
     def __init__(self, *, rate_limiter: PixivRateLimiter | None = None,
                  refresh_token: str | None = None, cookie: str | None = None,
-                 expected_user_id: str | None = None, public_only: bool = False) -> None:
-        self.settings = get_settings()
+                 expected_user_id: str | None = None, public_only: bool = False, settings=None) -> None:
+        self._settings_override = settings
+        self.settings = settings if settings is not None else get_settings()
         self.api = _StatusAwareAppAPI(timeout=self.settings.download_timeout_seconds)
         self.refresh_token = (self.settings.pixiv_refresh_token if refresh_token is None else refresh_token).strip()
         self.expected_user_id = expected_user_id if expected_user_id is not None else (getattr(self.settings, 'pixiv_primary_user_id', '').strip() or None)
         self.public_only = public_only
-        self._explicit_credentials = refresh_token is not None or cookie is not None
+        self._explicit_credentials = refresh_token is not None or cookie is not None or settings is not None
         self._injected_rate_limiter = rate_limiter
-        self.rate_limiter = rate_limiter or PixivRateLimiter(credential=self.refresh_token)
-        self.web = PixivWebClient(cookie=self.settings.pixiv_cookie if cookie is None else cookie, rate_limiter=self.rate_limiter)
+        self.rate_limiter = rate_limiter or PixivRateLimiter(credential=self.refresh_token, settings=settings)
+        self.web = PixivWebClient(cookie=self.settings.pixiv_cookie if cookie is None else cookie, rate_limiter=self.rate_limiter, settings=settings)
         self._auth_lock = asyncio.Lock()
         self._api_lock = asyncio.Lock()
         self._credentials_lock = asyncio.Lock()
@@ -652,8 +653,7 @@ class PixivPyClient(PixivClient):
 
     async def discover_novel_series(self, series_id: int) -> dict:
         """遍历 PixivPy novel_series 的 last_order 游标，禁止静默截断。"""
-        from app.core.config import get_settings
-        settings = get_settings()
+        settings = self._settings_override if self._settings_override is not None else get_settings()
         seen_ids: set[int] = set()
         seen_cursor: set[str] = set()
         works: list[dict] = []
@@ -711,7 +711,7 @@ class PixivPyClient(PixivClient):
 
     async def discover_manga_series(self, series_id: int) -> dict:
         """遍历漫画 Web AJAX；页数据不可信时不返回不完整结果。"""
-        settings = get_settings()
+        settings = self._settings_override if self._settings_override is not None else get_settings()
         seen: set[int] = set()
         works: list[dict] = []
         meta: dict = {}

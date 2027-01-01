@@ -27,10 +27,11 @@ logger = logging.getLogger(__name__)
 
 
 class LocalStorage:
-    def __init__(self) -> None:
-        self.settings = get_settings()
+    def __init__(self, *, settings=None, rate_limiter=None, mount_guard=None) -> None:
+        self.settings = settings if settings is not None else get_settings()
+        self.mount_guard = mount_guard
         self.root = self.settings.storage_root
-        self.rate_limiter = PixivRateLimiter()
+        self.rate_limiter = rate_limiter or PixivRateLimiter(settings=settings)
         self.shared_http_client: httpx.AsyncClient | None = None
 
     def version_dir(self, work_type: WorkType, pixiv_id: int, version_no: int) -> Path:
@@ -167,6 +168,8 @@ class LocalStorage:
 
     async def materialize(self, snapshot: RemoteSnapshot, version_no: int) -> tuple[str, list[dict]]:
         await require_writer_alive()
+        if self.mount_guard:
+            self.mount_guard.check()
         self.root.mkdir(parents=True, exist_ok=True)
         self._ensure_disk_space()
         target = self.version_dir(snapshot.work_type, snapshot.pixiv_id, version_no)
@@ -181,6 +184,9 @@ class LocalStorage:
                 return str(target), await self._write_ugoira(snapshot, target)
             return str(target), await self._write_images(snapshot, target)
         except (Exception, asyncio.CancelledError):
+            if self.mount_guard:
+                # Never clean a path on a replacement mount. Leave partial data for inspection.
+                self.mount_guard.check()
             await self._local_thread(shutil.rmtree, target, True)
             raise
 
@@ -579,6 +585,8 @@ class LocalStorage:
                 if declared:
                     self._ensure_disk_space(int(declared))
                 next_space_check = 64 * 1024 * 1024
+                if self.mount_guard:
+                    self.mount_guard.check()
                 with part.open("wb") as fp:
                     async for chunk in response.aiter_bytes(1024 * 1024):
                         size += len(chunk)
@@ -590,9 +598,13 @@ class LocalStorage:
                         sha.update(chunk)
                         fp.write(chunk)
             await require_writer_alive()
+            if self.mount_guard:
+                self.mount_guard.check()
             os.replace(part, path)
             return sha.hexdigest(), size
         finally:
+            if self.mount_guard:
+                self.mount_guard.check()
             part.unlink(missing_ok=True)
 
     def space_status(self) -> dict:
@@ -605,6 +617,8 @@ class LocalStorage:
                 "minimum_free_bytes": minimum, "paused": disk.free < minimum}
 
     def _ensure_disk_space(self, required_extra: int = 0) -> None:
+        if self.mount_guard:
+            self.mount_guard.check()
         free = self.space_status()["free_bytes"]
         required = self.settings.storage_min_free_bytes + max(0, int(required_extra))
         if free < required:

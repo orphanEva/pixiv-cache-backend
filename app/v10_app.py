@@ -1,25 +1,38 @@
 """Isolated V10 ASGI factory. Explicit injected runtime; never import V9 app."""
 from contextlib import asynccontextmanager
 from fastapi import FastAPI,APIRouter,Depends,Header,HTTPException,Query
+from fastapi.responses import JSONResponse
 from app.api.v10_library import make_library_router
 from app.core.security import authorized
 from app.core.errors import ArchiveStorageError
 from app.repositories.v10_archive import ArchiveRepository
 
 
-def create_app(runtime,*,api_key,start_workers=True):
+def create_app(runtime,*,api_key,start_workers=True,verify_dependencies=None,close_dependencies=None):
     @asynccontextmanager
     async def lifespan(app):
-        await runtime.initialize()
-        if start_workers:await runtime.start()
-        try:yield
-        finally:await runtime.stop()
+        try:
+            if verify_dependencies:await verify_dependencies()
+            await runtime.initialize()
+            if start_workers:await runtime.start()
+            yield
+        finally:
+            try:await runtime.stop()
+            finally:
+                if close_dependencies:await close_dependencies()
 
     async def auth(x_api_key:str|None=Header(None)):
         if len(api_key)<32:raise HTTPException(503,'API key not configured')
         if not authorized(api_key,x_api_key):raise HTTPException(401,'Invalid API key')
 
     app=FastAPI(title='Pixiv Cache V10',lifespan=lifespan)
+    @app.middleware('http')
+    async def archive_guard(request,call_next):
+        if request.url.path.startswith(('/api/library/','/media/')):
+            try:runtime.mount.check()
+            except ArchiveStorageError:return JSONResponse({'detail':'Archive mount unavailable'},status_code=503)
+        return await call_next(request)
+
     app.include_router(make_library_router(runtime.library,api_key))
     ops=APIRouter(dependencies=[Depends(auth)],tags=['v10-control'])
 
@@ -46,7 +59,7 @@ def create_app(runtime,*,api_key,start_workers=True):
     @ops.post('/api/sync/resume')
     async def resume():
         try:return {'paused':await runtime.set_sync_paused(False)}
-        except ArchiveStorageError as exc:raise HTTPException(409,'Archive mount unavailable') from exc
+        except (ArchiveStorageError,ValueError) as exc:raise HTTPException(409,str(exc)) from exc
 
     @ops.get('/api/compression/status')
     async def compression_status():return await runtime.compression.queue.status()

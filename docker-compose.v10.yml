@@ -1,0 +1,34 @@
+# Standalone project: use -f docker-compose.v10.yml explicitly.
+# MySQL and Redis are external; no database/Redis initialization or deletion.
+name: pixiv-v10
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.v10
+    image: pixiv-cache-backend:v10
+    env_file: .env.v10
+    environment:
+      V10_MOUNT_POINT: /data/pixiv
+    init: true
+    restart: "no"
+    ports:
+      - "127.0.0.1:18081:8000"
+    volumes:
+      - type: bind
+        source: /data/pixiv
+        target: /data/pixiv
+        bind:
+          create_host_path: false
+    stop_grace_period: 30m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready',timeout=5).close()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

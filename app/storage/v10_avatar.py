@@ -43,9 +43,10 @@ def inspect_image(data):
 
 
 class AvatarStorage:
-    def __init__(self, root: Path, http_client=None):
+    def __init__(self, root: Path, http_client=None, *, mount_guard=None):
         self.root = root.resolve(strict=True)
         self.http_client = http_client
+        self.mount_guard = mount_guard
 
     def _folder(self, author_id):
         folder = self.root / 'authors' / positive_id(author_id)
@@ -70,6 +71,7 @@ class AvatarStorage:
         return await asyncio.to_thread(self.publish,author_id,bytes(data))
 
     def publish(self, author_id, data):
+        if self.mount_guard:self.mount_guard.check()
         extension,_ = inspect_image(data)
         digest = hashlib.sha256(data).hexdigest()
         folder = self._folder(author_id)

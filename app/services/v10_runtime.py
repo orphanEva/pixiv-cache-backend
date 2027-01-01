@@ -32,6 +32,13 @@ BINDING_KEY='pixiv:v10:runtime:binding'
 COMP_CURSOR='pixiv:v10:{compression}:backfill-state'
 PROFILE_CURSOR='pixiv:v10:{sync}:profile-backfill-state'
 
+BIND_EMPTY = """
+local binding=redis.call('GET',KEYS[1])
+if binding then return binding==ARGV[1] and 1 or 0 end
+if redis.call('DBSIZE')~=0 then return 0 end
+redis.call('SET',KEYS[1],ARGV[1]); return 1
+"""
+
 SET_IF_OWNER="""
 if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
 redis.call('SET',KEYS[2],ARGV[2]); return 1
@@ -41,7 +48,7 @@ redis.call('SET',KEYS[2],ARGV[2]); return 1
 class V10Runtime:
     def __init__(self,*,sessions,redis,mount,account_id,deployment_id,sync,archive_worker,
                  compression,profiles,library,allow_compression=False,archive_workers=1,compression_workers=2,
-                 poll_seconds=1,backfill_interval=86400):
+                 poll_seconds=1,backfill_interval=86400,allow_sync=True,database_identity=None,require_empty_redis=False):
         if (not isinstance(deployment_id,str) or not deployment_id.strip() or len(deployment_id)>128
                 or not 1<=archive_workers<=8 or not 1<=compression_workers<=12
                 or not 0.01<=poll_seconds<=60 or not 60<=backfill_interval<=604800):
@@ -52,6 +59,9 @@ class V10Runtime:
         self.sync,self.archive_worker,self.compression,self.profiles,self.library=sync,archive_worker,compression,profiles,library
         self.control=SyncControl(redis)
         self.allow_compression=allow_compression
+        self.allow_sync=allow_sync
+        self.database_identity=database_identity
+        self.require_empty_redis=require_empty_redis
         self.archive_workers,self.compression_workers=archive_workers,compression_workers
         self.poll_seconds,self.backfill_interval=poll_seconds,backfill_interval
         self.tasks=[]
@@ -64,9 +74,14 @@ class V10Runtime:
         async with self.sessions() as s:
             await ArchiveRepository(s).assert_schema()
         await self.redis.ping()
-        binding=json.dumps(dict(deployment=self.deployment_id,account=self.account_id,root=str(self.mount.root)),
-                           sort_keys=True,separators=(',',':'))
-        await self.redis.set(BINDING_KEY,binding,nx=True)
+        binding_data=dict(deployment=self.deployment_id,account=self.account_id,root=str(self.mount.root))
+        if self.database_identity:binding_data['database']=self.database_identity
+        binding=json.dumps(binding_data,sort_keys=True,separators=(',',':'))
+        if self.require_empty_redis:
+            if not await self.redis.eval(BIND_EMPTY,1,BINDING_KEY,binding):
+                raise RuntimeError('V10 Redis must be empty or bound to this exact deployment')
+        else:
+            await self.redis.set(BINDING_KEY,binding,nx=True)
         if decode(await self.redis.get(BINDING_KEY))!=binding:
             raise RuntimeError('V10 Redis namespace belongs to another deployment')
         # On a new Redis DB, both groups start paused. Subsequent starts honor
@@ -74,6 +89,8 @@ class V10Runtime:
         from app.queues.v10_archive_dispatch import PAUSE_KEY
         await self.redis.set(PAUSE_KEY,'1',nx=True)
         await self.redis.set(self.compression.queue.keys[7],'1',nx=True)
+        if not self.allow_sync:
+            await self.control.set_paused(True)
         if not self.allow_compression:
             await self.compression.queue.pause(True)
         self.initialized=True
@@ -84,7 +101,9 @@ class V10Runtime:
 
     async def set_sync_paused(self,paused):
         if not self.initialized:raise RuntimeError('V10 runtime not initialized')
-        if not paused:self.mount.check()
+        if not paused:
+            self.mount.check()
+            if not self.allow_sync:raise ValueError('Sync rollout is not enabled')
         await self.control.set_paused(paused)
         return await self.control.paused()
 
@@ -98,7 +117,7 @@ class V10Runtime:
 
     async def sync_tick(self):
         self._ready()
-        if await self.control.paused():return 0
+        if not self.allow_sync or await self.control.paused():return 0
         ids=await self.sync.due(limit=8)
         for sid in ids:
             if self.stop_event.is_set() or await self.control.paused():break
@@ -114,6 +133,7 @@ class V10Runtime:
 
     async def archive_tick(self):
         self._ready()
+        if not self.allow_sync:return None
         return await self.archive_worker.run_one()
 
     async def compression_tick(self):
@@ -152,7 +172,7 @@ class V10Runtime:
 
     async def profile_backfill_tick(self):
         self._ready()
-        if self.profiles is None or await self.control.paused():return None
+        if not self.allow_sync or self.profiles is None or await self.control.paused():return None
         key=PROFILE_CURSOR
         lock_key=key+':lock'
         token=uuid.uuid4().hex
@@ -212,14 +232,15 @@ class V10Runtime:
         except ArchiveStorageError:mounted=False
         return {'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
                 'archive_queue':await self.archive_worker.queue.status(),'compression_queue':await self.compression.queue.status(),
-                'compression_rollout_enabled':self.allow_compression,'workers_running':len([t for t in self.tasks if not t.done()])}
+                'sync_rollout_enabled':self.allow_sync,'compression_rollout_enabled':self.allow_compression,'workers_running':len([t for t in self.tasks if not t.done()])}
 
 
 def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,mount_point:Path,
                      main_account_id,deployment_id,avatar_http_client=None,codec=None,disk_policy=None,
                      allow_compression=False,archive_workers=1,compression_workers=2,
-                     archive_capacity=10000,compression_capacity=3000,poll_seconds=1):
-    mount=ArchiveMount.verify(storage_root,mount_point)
+                     archive_capacity=10000,compression_capacity=3000,poll_seconds=1,
+                     volume_id=None,allow_sync=True,database_identity=None,require_empty_redis=False):
+    mount=ArchiveMount.verify(storage_root,mount_point,volume_id)
     if Path(materializer.root).resolve()!=mount.root:
         raise ValueError('Materializer root differs from guarded archive')
     if getattr(client,'public_only',False):
@@ -242,7 +263,7 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
 
     compression=CompressionService(sessions,cq,storage,admission=compression_admission)
     archive=ArchiveService(sessions,redis,client,materializer,storage,compression,primary=True)
-    profiles=AuthorProfileService(sessions,redis,client,AvatarStorage(mount.root,avatar_http_client),
+    profiles=AuthorProfileService(sessions,redis,client,AvatarStorage(mount.root,avatar_http_client,mount_guard=mount),
                                   main_account_id=main_account_id,disk_policy=disk) if avatar_http_client is not None else None
     sync=SyncService(sessions,redis,client,aq,main_account_id=main_account_id,archive_root=mount.root,disk_policy=disk,profiles=profiles)
     worker=ArchiveWorker(sessions,aq,archive,client=client,main_account_id=main_account_id,mount=mount,disk_policy=disk)
@@ -250,4 +271,5 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
     return V10Runtime(sessions=sessions,redis=redis,mount=mount,account_id=main_account_id,deployment_id=deployment_id,
                       sync=sync,archive_worker=worker,compression=compression,profiles=profiles,library=library,
                       allow_compression=allow_compression,archive_workers=archive_workers,
-                      compression_workers=compression_workers,poll_seconds=poll_seconds)
+                      compression_workers=compression_workers,poll_seconds=poll_seconds,allow_sync=allow_sync,
+                      database_identity=database_identity,require_empty_redis=require_empty_redis)

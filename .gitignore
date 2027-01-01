@@ -11,3 +11,8 @@ data/
 logs/
 *.jsonl
 
+
+# V10 local credentials
+.env.v10
+.env.v10.*
+!.env.v10.example
