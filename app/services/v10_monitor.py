@@ -102,14 +102,14 @@ class RuntimeMonitor:
                 return
             row["suppressed"] = suppressed if signature == previous else 0
             self._errors[worker] = (signature, now, 0)
-            logger.warning("worker=%s account=%s work=%s file=%s subscription=%s outcome=error type=%s code=%s at=%s suppressed=%s",
-                           worker, row.get("account_id", "-"), row.get("pixiv_id", "-"), row.get("file_id", "-"), row.get("subscription_id", "-"),
+            logger.warning("worker=%s account=%s author=%s work=%s file=%s subscription=%s outcome=error type=%s code=%s at=%s suppressed=%s",
+                           worker, row.get("account_id", "-"), row.get("author_id", "-"), row.get("pixiv_id", "-"), row.get("file_id", "-"), row.get("subscription_id", "-"),
                            row["error_type"], row.get("error_code", "-"),
                            row["location"], row["suppressed"])
         else:
             self._errors.pop(worker, None)
-            logger.info("worker=%s account=%s work=%s file=%s subscription=%s outcome=%s reason=%s elapsed=%.3fs",
-                        worker, row.get("account_id", "-"), row.get("pixiv_id", "-"),
+            logger.info("worker=%s account=%s author=%s work=%s file=%s subscription=%s outcome=%s reason=%s elapsed=%.3fs",
+                        worker, row.get("account_id", "-"), row.get("author_id", "-"), row.get("pixiv_id", "-"),
                         row.get("file_id", "-"), row.get("subscription_id", "-"),
                         row["outcome"], row.get("reason", "-"), row["elapsed_seconds"])
         row["event_id"] = uuid.uuid4().hex

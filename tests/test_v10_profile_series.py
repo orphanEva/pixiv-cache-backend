@@ -100,7 +100,13 @@ async def test_profile_fetch_and_preserve_avatar_on_failure(sys):
         assert len(list((sys.root/'authors'/'11').glob('*.png')))==1
         sys.client.profile.avatar_url='http://localhost:8080/avatar.png'
         sys.client.profile.description='updated'
-        assert not (await service.refresh(11)).avatar_updated
+        from unittest.mock import patch
+        with patch('app.services.v10_author_profile.logger.warning') as warning:
+            assert not (await service.refresh(11)).avatar_updated
+        warning.assert_called_once()
+        logged=warning.call_args.args[0] % warning.call_args.args[1:]
+        assert 'author=11' in logged and 'type=ValueError' in logged
+        assert 'localhost' not in logged and 'http://' not in logged
         assert len(requests)==2
         async with sys.sessions() as s:
             a=await s.get(Author,'11')
@@ -250,3 +256,20 @@ async def test_secondary_series_waits_for_compression_without_skipping_members(s
     assert (await sys.service.step(sid)).outcome=='complete'
     assert (await sys.q.claim()).pixiv_id==8
     assert sys.client.calls==[42]
+
+
+async def test_profile_backfill_preserves_exact_legacy_keys(sys):
+    async with sys.sessions() as s:
+        for aid in ('0','0002','11','12'):
+            await ArchiveRepository(s).author(aid)
+        await s.commit()
+    profiles=AuthorProfileService(sys.sessions,sys.redis,sys.client,AvatarStorage(sys.root),
+                                  main_account_id=10,disk_policy=sys.policy)
+    assert await profiles.missing_batch(limit=1)==['0']
+    assert await profiles.missing_batch(after_id='0',limit=1)==['0002']
+    assert await profiles.missing_batch(after_id='0002',limit=1)==['11']
+    for aid in ('0','0002'):
+        assert (await profiles.refresh(aid)).outcome=='skipped_invalid_author_id'
+    async with sys.sessions() as s:
+        assert await s.get(Author,'0') is not None
+        assert await s.get(Author,'0002') is not None

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import logging
 
 import httpx
 from sqlalchemy import select, or_
@@ -13,7 +12,7 @@ from app.models.v10 import Author
 from app.queues.v10_archive_dispatch import positive_id, SyncControl
 from app.repositories.v10_archive import ArchiveRepository
 
-logger = logging.getLogger(__name__)
+from app.services.v10_monitor import error_details, logger
 
 
 @dataclass(frozen=True)
@@ -48,11 +47,21 @@ class AuthorProfileService:
             await ArchiveRepository(session).assert_schema()
             stmt=select(Author.id).where(or_(Author.avatar_path.is_(None),Author.description.is_(None)))
             if after_id is not None:
-                stmt=stmt.where(Author.id>positive_id(after_id))
+                # SQL keyset cursor is the exact stored key, not a remote ID.
+                # Legacy migration accepts zero and leading-zero IDs. Normalizing
+                # or rejecting them here can stall or skip the remaining authors.
+                if not isinstance(after_id,str) or len(after_id)>32:
+                    raise ValueError('Invalid author profile cursor')
+                stmt=stmt.where(Author.id>after_id)
             return list((await session.scalars(stmt.order_by(Author.id).limit(limit))).all())
 
     async def refresh(self, author_id):
-        aid=positive_id(author_id)
+        try:
+            aid=positive_id(author_id)
+        except ValueError:
+            return ProfileResult('skipped_invalid_author_id')
+        if aid!=str(author_id):
+            return ProfileResult('skipped_invalid_author_id')
         if await self.control.paused():
             return ProfileResult('paused')
         lease=RenewingRedisLock(self.redis,f'pixiv:v10:author-profile:{aid}',ttl_seconds=120,wait_seconds=0)
@@ -79,9 +88,11 @@ class AuthorProfileService:
             if profile.avatar_url and decision.allowed:
                 try:
                     path=await self.avatars.fetch(aid,profile.avatar_url)
-                except (OSError,ValueError,httpx.HTTPError,PixivRemoteError):
+                except (OSError,ValueError,httpx.HTTPError,PixivRemoteError) as exc:
                     # Keep prior valid avatar; do not log signed URLs or text.
-                    logger.warning('v10_avatar_fetch_failed',extra={'author_id':aid})
+                    details=error_details(exc)
+                    logger.warning('worker=author_avatar account=%s author=%s outcome=error type=%s code=%s at=%s',
+                                   self.account,aid,details['error_type'],details.get('error_code','-'),details['location'])
             async with self.sessions() as session:
                 author=(await session.scalars(select(Author).where(Author.id==aid).with_for_update())).one_or_none()
                 if author is None:

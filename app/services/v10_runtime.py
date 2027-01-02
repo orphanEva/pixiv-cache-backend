@@ -206,7 +206,12 @@ class V10Runtime:
                 state={'cursor':None,'next_pass':time.time()+self.backfill_interval}
                 result=None
             else:
-                update(phase="profile", account_id=self.account_id, author_id=str(ids[0]))
+                update(phase="profile", author_id=str(ids[0]))
+                try:
+                    if positive_id(ids[0])==ids[0]:
+                        update(account_id=self.account_id)
+                except ValueError:
+                    pass
                 try:result=await self.profiles.refresh(ids[0])
                 except (PixivAuthError,PixivAuthenticationUnavailableError):
                     await self.control.set_paused(True)

@@ -550,3 +550,35 @@ async def test_monitor_requires_auth_and_reports_actual_account_fields(system):
             assert data['accounts'][0]['tasks'][0]['pixiv_id']=='42'
             assert data['archive']['running']==[]
             assert (await c.get('/api/monitor?limit=101')).status_code==422
+
+
+async def test_profile_backfill_recovers_from_legacy_zero_cursor(system):
+    import json
+    from unittest.mock import AsyncMock
+    from app.models.v10 import Author
+    from app.repositories.v10_archive import ArchiveRepository
+    from app.schemas.pixiv import AuthorProfile
+    from app.services.v10_runtime import PROFILE_CURSOR
+    from app.services.v10_author_profile import AuthorProfileService
+    from app.storage.v10_avatar import AvatarStorage
+
+    system.r.profiles=AuthorProfileService(system.sessions,system.redis,system.client,
+                                           AvatarStorage(system.root),main_account_id=10)
+    async with system.sessions() as s:
+        for aid in ('0','0002','11'):
+            await ArchiveRepository(s).author(aid)
+        await s.commit()
+    await system.r.control.set_paused(False)
+    await system.redis.set(PROFILE_CURSOR,json.dumps({'cursor':'0','next_pass':0}))
+    fetch=AsyncMock(return_value=AuthorProfile(pixiv_id=1,name='valid',description='bio'))
+    system.client.get_author_profile=fetch
+    assert (await system.r.profile_backfill_tick()).outcome=='skipped_invalid_author_id'
+    fetch.assert_not_awaited()
+    assert json.loads(await system.redis.get(PROFILE_CURSOR))['cursor']=='0002'
+    assert (await system.r.profile_backfill_tick()).outcome=='updated'
+    fetch.assert_awaited_once_with(1)
+    assert json.loads(await system.redis.get(PROFILE_CURSOR))['cursor']=='1'
+    async with system.sessions() as s:
+        assert (await s.get(Author,'1')).description=='bio'
+        assert await s.get(Author,'0') is not None
+        assert await s.get(Author,'0002') is not None
