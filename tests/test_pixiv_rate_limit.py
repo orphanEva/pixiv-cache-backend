@@ -71,3 +71,27 @@ async def test_positive_pacing_without_injected_redis_fails_closed():
     with pytest.raises(PixivUnavailableError,match='limiter is unavailable'):
         await limiter.wait()
     assert limiter.redis is None
+
+
+@pytest.mark.asyncio
+async def test_v10_separate_account_slots_but_shared_cooldown():
+    from types import SimpleNamespace
+    r=fakeredis.aioredis.FakeRedis(decode_responses=True)
+    settings=SimpleNamespace(pixiv_refresh_token='primary',pixiv_cookie='',
+                             pixiv_request_interval_seconds=.05,pixiv_global_request_interval_seconds=0)
+    main=PixivRateLimiter(r,credential='primary',settings=settings,shared_identity='stable',interval_seconds=.05,cooldown_seconds=.05)
+    helper=PixivRateLimiter(r,account_id='42',settings=settings,shared_identity='stable',interval_seconds=.05,cooldown_seconds=.05)
+    try:
+        assert main.key!=helper.key
+        assert main.global_key==helper.global_key
+        await asyncio.gather(main.wait(),helper.wait())
+        assert await r.get(main.key+':next')
+        assert await r.get(helper.key+':next')
+        assert not await r.exists(main.global_key+':next')
+        await helper.penalize('0.12')
+        assert await r.get(main.global_key+':cooldown')
+        start=time.monotonic()
+        await main.wait()
+        assert time.monotonic()-start>=.09
+    finally:
+        await r.aclose()

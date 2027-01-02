@@ -61,7 +61,7 @@ class ArchiveWorker:
         decision=await check_download(self.disk,self.mount.root,self.secondary_gate,work_type=kind,discovery_type=discovery)
         if not decision.allowed:raise Deferred(decision.reason)
 
-    async def run_one(self):
+    async def run_one(self,*,allow_primary_public=True):
         claim=await self.queue.claim()
         if claim is None:return None
         update(phase="local_check", pixiv_id=str(claim.pixiv_id), author_id=claim.author_id, work_type=claim.work_type)
@@ -128,10 +128,13 @@ class ArchiveWorker:
             public_recheck=bool(work and work.status=='active' and recheck
                 and not claim.manual_recheck and not claim.repair)
             fresh_public=work is None and not recheck and claim.public_confirmed
-            if (self.auxiliary and (fresh_public or public_recheck)
+            helper_eligible=bool(self.auxiliary and self.auxiliary.slots and (fresh_public or public_recheck)
                     and (work.type if work else claim.work_type) in ('illust','manga','novel')
-                    and not await self.ledger.unresolved(claim)):
+                    and not await self.ledger.unresolved(claim))
+            if helper_eligible:
                 slot=self.auxiliary.acquire()
+                if slot is None and not allow_primary_public:
+                    return await defer('primary_producing',delay=5000)
             if slot:
                 active_client,active_account=slot.archive.client,slot.account_id
                 update(phase="remote_detail", account_id=active_account)

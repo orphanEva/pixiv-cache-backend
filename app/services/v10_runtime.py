@@ -17,6 +17,7 @@ from app.core.v10_disk_policy import DiskAdmissionPolicy
 from app.core.v10_mount import ArchiveMount
 from app.queues.compression import CompressionQueue
 from app.queues.v10_archive_dispatch import ArchiveDispatchQueue, SyncControl, positive_id, decode
+from app.queues.v10_public_tasks import PublicTaskQueue, ProducerWatermark
 from app.repositories.v10_archive import ArchiveRepository
 from app.services.v10_archive import ArchiveService
 from app.services.v10_author_profile import AuthorProfileService
@@ -53,7 +54,7 @@ redis.call('SET',KEYS[2],ARGV[2]); return 1
 class V10Runtime:
     def __init__(self,*,sessions,redis,mount,account_id,deployment_id,sync,archive_worker,
                  compression,profiles,library,allow_compression=False,archive_workers=1,compression_workers=2,
-                 poll_seconds=1,backfill_interval=86400,allow_sync=True,database_identity=None,require_empty_redis=False,secondary_gate=None):
+                 poll_seconds=1,backfill_interval=86400,allow_sync=True,database_identity=None,require_empty_redis=False,secondary_gate=None,archive_low_watermark=None):
         if (not isinstance(deployment_id,str) or not deployment_id.strip() or len(deployment_id)>128
                 or not 1<=archive_workers<=8 or not 1<=compression_workers<=12
                 or not 0.01<=poll_seconds<=60 or not 60<=backfill_interval<=604800):
@@ -77,6 +78,11 @@ class V10Runtime:
         self.stop_event=asyncio.Event()
         self.initialized=False
         self.monitor=RuntimeMonitor()
+        self.watermark=ProducerWatermark(archive_worker.queue,archive_low_watermark)
+        pool=archive_worker.auxiliary
+        self.public_tasks=PublicTaskQueue(redis) if pool and pool.slots else None
+        self.producer_idle=False
+        self.consumer_rotation=0
 
     async def initialize(self):
         # No calls to Pixiv or DDL. Fail before starting any worker.
@@ -128,22 +134,91 @@ class V10Runtime:
     async def sync_tick(self):
         self._ready()
         if not self.allow_sync or await self.control.paused():return 0
-        ids=await self.sync.due(limit=8)
+        pressure=await self.watermark.state()
+        if pressure['draining']:
+            self.producer_idle=False
+            return 0
+        ids=await self.sync.due(limit=32 if self.public_tasks else 8)
+        primary_count=0
+        dispatched=0
+        self.producer_idle=False
         for sid in ids:
             if self.stop_event.is_set() or await self.control.paused():break
+            if (await self.watermark.state())['draining']:break
             update(phase="sync", account_id=self.account_id, subscription_id=sid)
             try:
-                result=await self.sync.step(sid)
+                role=await self.sync.classify(sid) if self.public_tasks else None
+                if role=='not_due':continue
+                if role=='public':
+                    update(phase='public_enqueue',account_id=None)
+                    result=await self.public_tasks.enqueue('subscription',sid)
+                    self.monitor.finish('sync',result)
+                    if result=='queued':dispatched+=1
+                    if result=='full':break
+                    continue
+                if primary_count>=8:break
+                primary_count+=1
+                result=await self.sync.step(sid,role=role) if self.public_tasks else await self.sync.step(sid)
                 self.monitor.finish("sync", result)
             except (PixivAuthError,PixivAuthenticationUnavailableError) as exc:
                 self.monitor.finish("sync", exc=exc)
                 await self.control.set_paused(True)
                 break
             except Exception as exc:
-                # Per-subscription backoff was persisted by service; leave the
-                # cursor untouched and continue other subscriptions.
                 self.monitor.finish('sync', exc=exc)
-        return len(ids)
+        self.producer_idle=primary_count==0
+        return dispatched+primary_count
+
+    async def public_tick(self):
+        if not self.public_tasks or await self.control.paused():return None
+        # Drain runnable archive work before further discovery adds more.
+        if (await self.watermark.state())['draining']:return None
+        job=await self.public_tasks.claim()
+        if job is None:return None
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(self.public_tasks.lease_ms/3000)
+                if not await self.public_tasks.renew(job):return
+        hb=asyncio.create_task(heartbeat())
+        try:
+            if job.kind=='subscription':
+                update(phase="public_subscription",subscription_id=int(job.target))
+                result=await self.sync.step(int(job.target),role='public')
+            else:
+                update(phase="public_profile",author_id=job.target)
+                result=await self.profiles.refresh(job.target,helper_only=True) if self.profiles else None
+            if getattr(result,'outcome',None) in ('busy','paused'):
+                await self.public_tasks.defer(job)
+            else:
+                await self.public_tasks.finish(job)
+            return result
+        except (PixivAuthError,PixivAuthenticationUnavailableError):
+            # Only a primary confirmation can propagate these; helper auth
+            # failures are wrapped by the shared account pool.
+            await self.control.set_paused(True)
+            await self.public_tasks.defer(job,60000)
+            raise
+        except Exception:
+            # Subscription errors already have durable database backoff.
+            # Profile jobs have no SQL retry schedule; keep their handoff.
+            if job.kind=='profile':await self.public_tasks.defer(job,60000)
+            else:await self.public_tasks.finish(job)
+            raise
+        finally:
+            hb.cancel()
+            await asyncio.gather(hb,return_exceptions=True)
+
+    async def consumer_tick(self):
+        self._ready()
+        if not self.allow_sync or await self.control.paused():return None
+        pressure=await self.watermark.state()
+        self.consumer_rotation+=1
+        if not pressure['draining'] and self.consumer_rotation%2==0:
+            result=await self.public_tick()
+            if result is not None:return result
+        result=await self.archive_worker.run_one(allow_primary_public=pressure['draining'] or self.producer_idle or not self.public_tasks)
+        if result is not None:return result
+        return await self.public_tick()
 
     async def recheck_tick(self):
         self._ready()
@@ -212,7 +287,14 @@ class V10Runtime:
                         update(account_id=self.account_id)
                 except ValueError:
                     pass
-                try:result=await self.profiles.refresh(ids[0])
+                try:
+                    if self.public_tasks and str(ids[0]).isascii() and str(ids[0]).isdigit() and 0<int(ids[0])<10**32 and str(int(ids[0]))==ids[0]:
+                        update(phase='profile_enqueue',account_id=None)
+                        queued=await self.public_tasks.enqueue('profile',ids[0])
+                        if queued not in ('queued','duplicate'):return None
+                        result=queued
+                    else:
+                        result=await self.profiles.refresh(ids[0])
                 except (PixivAuthError,PixivAuthenticationUnavailableError):
                     await self.control.set_paused(True)
                     return None
@@ -245,7 +327,7 @@ class V10Runtime:
         self.stop_event.clear()
         workers=[('sync',self.sync_tick),('recheck',self.recheck_tick),('profile_backfill',self.profile_backfill_tick),
                  ('compression_backfill',self.compression_backfill_tick)]
-        workers.extend((f'archive_{i}',self.archive_tick) for i in range(self.archive_workers))
+        workers.extend((f'archive_{i}',self.consumer_tick) for i in range(self.archive_workers))
         workers.extend((f'compression_{i}',self.compression_tick) for i in range(self.compression_workers))
         self.tasks=[asyncio.create_task(self._loop(name,fn),name='v10_'+name) for name,fn in workers]
 
@@ -269,6 +351,8 @@ class V10Runtime:
             account["tasks"]=[row for row in snapshot["active"] if row.get("account_id")==account["account_id"]]
         snapshot["accounts"]=accounts
         snapshot["archive"]=await self.archive_worker.queue.details(limit)
+        snapshot["public_queue"]=await self.public_tasks.status() if self.public_tasks else None
+        snapshot["producer"]={**await self.watermark.state(),"idle":self.producer_idle}
         snapshot["compression"]=await self.compression.queue.details(limit)
         return snapshot
 
@@ -281,7 +365,8 @@ class V10Runtime:
                 'secondary_images_ready':mounted and self.initialized and secondary.allowed,
                 'secondary_images_reason':secondary.reason if mounted else 'mount_unavailable',
                 'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
-                'archive_queue':await self.archive_worker.queue.status(),'compression_queue':await self.compression.queue.status(),
+                'archive_queue':await self.archive_worker.queue.status(),'public_queue':await self.public_tasks.status() if self.public_tasks else None,
+                'producer':{**await self.watermark.state(),'idle':self.producer_idle},'compression_queue':await self.compression.queue.status(),
                 'auxiliary_accounts':self.archive_worker.auxiliary.status() if self.archive_worker.auxiliary else {'configured':0,'busy':0,'auth_cooldown':0},
                 'sync_rollout_enabled':self.allow_sync,'compression_rollout_enabled':self.allow_compression,'original_reclaim_enabled':self.compression.allow_reclaim,'workers_running':len([t for t in self.tasks if not t.done()])}
 
@@ -290,7 +375,7 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
                      main_account_id,deployment_id,avatar_http_client=None,codec=None,disk_policy=None,
                      allow_compression=False,archive_workers=1,compression_workers=2,
                      archive_capacity=10000,compression_capacity=3000,poll_seconds=1,
-                     volume_id=None,allow_sync=True,database_identity=None,require_empty_redis=False,auxiliary_clients=(),allow_reclaim=False):
+                     volume_id=None,allow_sync=True,database_identity=None,require_empty_redis=False,auxiliary_clients=(),allow_reclaim=False,archive_low_watermark=None):
     mount=ArchiveMount.verify(storage_root,mount_point,volume_id)
     if Path(materializer.root).resolve()!=mount.root:
         raise ValueError('Materializer root differs from guarded archive')
@@ -333,4 +418,4 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
                       sync=sync,archive_worker=worker,compression=compression,profiles=profiles,library=library,
                       allow_compression=allow_compression,archive_workers=archive_workers,
                       compression_workers=compression_workers,poll_seconds=poll_seconds,allow_sync=allow_sync,
-                      database_identity=database_identity,require_empty_redis=require_empty_redis,secondary_gate=secondary_gate)
+                      database_identity=database_identity,require_empty_redis=require_empty_redis,secondary_gate=secondary_gate,archive_low_watermark=archive_low_watermark)

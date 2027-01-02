@@ -52,7 +52,8 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
     sessions=async_sessionmaker(engine,expire_on_commit=False)
     # Use a stable non-secret identity, not the rotating token; share App/Web/CDN pacing.
     limiter=PixivRateLimiter(client_redis,credential='v10-primary:'+settings.main_account_id,
-                             interval_seconds=settings.request_interval_seconds,settings=adapter)
+                             interval_seconds=settings.request_interval_seconds,settings=adapter,
+                             shared_identity='v10-primary:'+settings.main_account_id)
     client=client_factory(rate_limiter=limiter,refresh_token=adapter.pixiv_refresh_token,
                          cookie=adapter.pixiv_cookie,expected_user_id=settings.main_account_id,settings=adapter)
     materializer=storage_factory(settings=adapter,rate_limiter=limiter,mount_guard=mount)
@@ -80,7 +81,8 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
         codec=JxlCodec(threads=settings.codec_threads),allow_sync=settings.enable_sync,
         allow_compression=settings.enable_compression,archive_workers=settings.archive_workers,
         compression_workers=settings.compression_workers,archive_capacity=settings.archive_capacity,
-        compression_capacity=settings.compression_capacity,auxiliary_clients=auxiliary,allow_reclaim=settings.reclaim_originals)
+        compression_capacity=settings.compression_capacity,auxiliary_clients=auxiliary,allow_reclaim=settings.reclaim_originals,
+        archive_low_watermark=settings.archive_low_watermark)
     async def verify():
         await verify_queue(client_redis)
         if settings.reclaim_originals:

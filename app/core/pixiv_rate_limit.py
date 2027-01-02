@@ -55,11 +55,15 @@ local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local ready = 0
 for _, i in ipairs({1,2,4,5}) do
-    ready = math.max(ready, tonumber(redis.call('GET', KEYS[i]) or '0'))
+    if i ~= 4 or tonumber(ARGV[2]) > 0 then
+        ready = math.max(ready, tonumber(redis.call('GET', KEYS[i]) or '0'))
+    end
 end
 if ready > now then return ready - now end
 redis.call('SET', KEYS[1], now + tonumber(ARGV[1]), 'PX', math.max(1000, tonumber(ARGV[1]) * 2))
-redis.call('SET', KEYS[4], now + tonumber(ARGV[2]), 'PX', math.max(1000, tonumber(ARGV[2]) * 2))
+if tonumber(ARGV[2]) > 0 then
+    redis.call('SET', KEYS[4], now + tonumber(ARGV[2]), 'PX', math.max(1000, tonumber(ARGV[2]) * 2))
+end
 return 0
 """
 
@@ -116,7 +120,13 @@ class PixivRateLimiter:
         self.global_interval = self.interval
         primary = (settings.pixiv_refresh_token or settings.pixiv_cookie or 'anonymous').strip()
         configured_global = getattr(settings, 'pixiv_global_request_interval_seconds', None)
-        if account_id is None and identity == primary and interval_seconds is None and configured_global is not None:
+        if account_id is None and shared_identity is not None:
+            # Stable V10 primary identity shares cooldown with helpers, while
+            # its own next-request key stays independent of the global pace.
+            self.global_key=f'{prefix}:{{{hashlib.sha256(shared_identity.encode("utf-8")).hexdigest()}}}'
+            self.key=self.global_key+':primary'
+            self.global_interval=float(configured_global if configured_global is not None else self.interval)
+        elif account_id is None and identity == primary and interval_seconds is None and configured_global is not None:
             # Keep the legacy aggregate Redis bucket so existing upstream pauses survive.
             self.global_interval = float(configured_global)
             self.key = self.global_key + ':primary'
@@ -129,7 +139,7 @@ class PixivRateLimiter:
             self.global_key = f'{prefix}:{{{primary_digest}}}'
             self.key = self.global_key + ':account:' + account_id
             self.global_interval = float(configured_global if configured_global is not None else settings.pixiv_request_interval_seconds)
-            if min(self.global_interval, self.interval) <= 0:
+            if self.global_interval < 0 or self.interval <= 0:
                 raise ValueError('Account pool requires positive pacing')
 
     def _redis(self):
@@ -146,7 +156,7 @@ class PixivRateLimiter:
                 delay_ms = int(await self._redis().eval(
                     _ACQUIRE, 6, self.key + ':next', self.key + ':cooldown', self.key + ':manual_pause',
                     self.global_key + ':next', self.global_key + ':cooldown', self.global_key + ':manual_pause',
-                    max(1, math.ceil(self.interval * 1000)), max(1, math.ceil(self.global_interval * 1000)),
+                    max(1, math.ceil(self.interval * 1000)), max(0, math.ceil(self.global_interval * 1000)),
                 ))
             except Exception:
                 # Do not silently send an unthrottled burst when Redis is down.

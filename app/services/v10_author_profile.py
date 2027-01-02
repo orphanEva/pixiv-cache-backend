@@ -56,7 +56,7 @@ class AuthorProfileService:
                 stmt=stmt.where(Author.id>after_id)
             return list((await session.scalars(stmt.order_by(Author.id).limit(limit))).all())
 
-    async def refresh(self, author_id):
+    async def refresh(self, author_id, *, helper_only=False):
         try:
             aid=positive_id(author_id)
         except ValueError:
@@ -80,6 +80,8 @@ class AuthorProfileService:
             reader=self.account
             profile=None
             slot=self.auxiliary.acquire() if self.auxiliary else None
+            if helper_only and slot is None:
+                return ProfileResult('busy')
             if slot:
                 try:
                     profile=await self.auxiliary.read(slot,'get_author_profile',int(aid))

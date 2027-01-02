@@ -497,3 +497,20 @@ head, leaving the authoritative frontier intact. Successful helper scans
 do not advance the authoritative full-scan timestamp or replace its anchor;
 the seven-day primary full-scan policy still applies. No private collection
 or relationship discovery work is routed through helper slots.
+
+## 生产者、公共消费者及高低水位
+
+- 主账号处理其关注列表、私有收藏、合集及完整权威作者扫描；辅助账号
+  分担公开作者资料、符合条件的增量作者扫描及有公开访问证据的作品归档。
+  初次完整扫描仍使用主账号，不混用不同账号的分页游标。
+- `V10_ARCHIVE_CAPACITY` 同时为作品队列容量上限与高水位；可设 100000。
+  `V10_ARCHIVE_LOW_WATERMARK` 默认容量的 30%，可设 30000。
+  高水位停止新增发现、优先排空可运行的归档任务；低水位恢复。
+  主账号在没有待执行的主账号生产任务或排空阶段可参与公开归档。
+  私有或须主账号确认的任务不受这一角色约束。
+- `V10_REQUEST_INTERVAL_SECONDS` 为各账号自身请求间隔（默认 2 秒），
+  `V10_GLOBAL_REQUEST_INTERVAL_SECONDS` 为所有账号的合计请求间隔，
+  未设置时等于前者。仅在服务允许的速率范围内配置；0 表示不设置额外
+  合计间隔，不关闭共享 429 冷却、Retry-After 或人工暂停。
+- 不需要重新迁移 MySQL、清空 Redis 或移动归档文件。
+  新公共任务队列使用独立 Redis key，遵守原同步暂停状态。

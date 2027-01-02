@@ -180,20 +180,54 @@ class SyncService:
                 raise ValueError('Pixiv pagination did not advance')
         return result
 
-    async def step(self, sid):
+    def _selection(self,row,discovery):
+        scope=scope_for(row,self.account,discovery)
+        frontiers=load_frontiers(row.frontier_json,scope)
+        state=self._state(row,scope)
+        lanes=self._lanes(row,discovery)
+        clock=now()
+        for name in lanes:
+            progress=state['lanes'].get(name,{})
+            completed=timestamp(progress.get('completed_at'),clock)
+            if progress.get('done') and completed and name!='related_following' and clock-completed>=timedelta(seconds=row.interval_seconds):
+                state['lanes'].pop(name,None)
+        active=[name for name in lanes if not state['lanes'].get(name,{}).get('done')]
+        return scope,frontiers,state,lanes,active
+
+    def _lane_role(self,lane,state,frontiers):
+        if not self.auxiliary or not self.auxiliary.slots or lane is None:return 'primary'
+        if lane=='profile':return 'public'
+        if not lane.startswith('own_'):return 'primary'
+        current=state['lanes'].get(lane,{})
+        plan=current.get('plan')
+        if not valid_plan(plan,now()):
+            plan=start_lane(None if current else frontiers.get(lane),now())
+        if plan['mode']=='incremental' and plan.get('reader_account')!=self.account:
+            return 'public'
+        return 'primary'
+
+    async def classify(self,sid):
+        row,discovery,_=await self._load(sid)
+        if row is None:return 'primary'
+        if row.next_run_at and row.next_run_at>now():return 'not_due'
+        _,frontiers,state,_,active=self._selection(row,discovery)
+        return self._lane_role(active[state['rotation']%len(active)] if active else None,state,frontiers)
+
+    async def step(self, sid, *, role=None):
         if await self.control.paused():
             return SyncStep('paused')
         async with self.sessions() as session:
             await ArchiveRepository(session).assert_schema()
             typ = await session.scalar(select(SyncSubscription.type).where(SyncSubscription.id==sid))
         if typ in SERIES_TYPES:
+            if role=='public':return SyncStep('role_changed')
             result=await self.series_sync.step(sid)
             return SyncStep(result.outcome,'series',result.count,result.reason)
         lease = RenewingRedisLock(self.redis, f'pixiv:v10:subscription:{int(sid)}', ttl_seconds=120, wait_seconds=0)
         if not await lease.acquire():
             return SyncStep('busy')
         try:
-            return await self._step(sid, lease)
+            return await self._step(sid, lease,role=role)
         except Exception as exc:
             try:await record_sync_backoff(self.sessions,sid,lease,exc,seconds=self.deferred_seconds)
             except Exception:logger.warning('v10_sync_backoff_failed',extra={'subscription_id':sid})
@@ -201,32 +235,24 @@ class SyncService:
         finally:
             await lease.release()
 
-    async def _step(self, sid, lease):
+    async def _step(self, sid, lease, *, role=None):
         row, discovery, signature = await self._load(sid)
         if row is None:
             return SyncStep('disabled_or_unsupported')
         if await self.control.paused():
             return SyncStep('paused')
-        await self._identity()
-        scope = scope_for(row,self.account,discovery)
-        frontiers=load_frontiers(row.frontier_json,scope)
-        state = self._state(row,scope)
-        lanes = self._lanes(row, discovery)
-        # A disk-gated lane may be deferred for days. Do not starve an already
-        # completed independent lane (e.g. novels) while waiting for images.
-        clock=now()
-        for name in lanes:
-            progress=state['lanes'].get(name,{})
-            completed=timestamp(progress.get('completed_at'),clock)
-            if progress.get('done') and completed and name!='related_following' and clock-completed>=timedelta(seconds=row.interval_seconds):
-                state['lanes'].pop(name,None)
-        active = [lane for lane in lanes if not state['lanes'].get(lane, {}).get('done')]
+        scope,frontiers,state,lanes,active=self._selection(row,discovery)
+        lane=active[state['rotation'] % len(active)] if active else None
+        actual_role=self._lane_role(lane,state,frontiers)
+        if role is not None and row.next_run_at and row.next_run_at>now():
+            return SyncStep('not_due')
+        if role is not None and role!=actual_role:
+            return SyncStep('role_changed')
+        if role!='public':
+            await self._identity()
         if not active:
             persisted = await self._checkpoint(sid, lease, signature, None, complete=True)
             return SyncStep('complete' if persisted else 'paused')
-        # Rotation across unfinished lanes prevents gated images from blocking
-        # novel pages or one-time following pagination.
-        lane = active[state['rotation'] % len(active)]
         lane_state = state['lanes'].get(lane, {})
         cursor = lane_state.get('cursor')
         state['rotation'] += 1
@@ -235,12 +261,14 @@ class SyncService:
         monitor_update(phase=lane, author_id=str(uid) if row.type=="author" else None)
         if lane == 'profile':
             try:
-                result = await self.profiles.refresh(uid)
+                result = await self.profiles.refresh(uid,helper_only=True) if role=='public' else await self.profiles.refresh(uid)
             except (PixivAuthError, PixivAuthenticationUnavailableError):
                 raise
             except PixivRemoteError as exc:
                 persisted=await self._checkpoint(sid,lease,signature,state,deferred=True)
                 return SyncStep('deferred' if persisted else 'paused',lane,reason=type(exc).__name__)
+            if role=='public' and result.outcome=='busy':
+                return SyncStep('busy',lane,reason='auxiliary_busy')
             if result.outcome != 'updated':
                 persisted=await self._checkpoint(sid,lease,signature,state,deferred=True)
                 return SyncStep('deferred' if persisted else 'paused',lane,reason=result.outcome)
@@ -289,6 +317,8 @@ class SyncService:
                 slot=self.auxiliary.acquire()
         if slot:
             reader=slot.account_id
+        if reader is None and role=='public' and slot is None:
+            return SyncStep('busy',lane,reason='auxiliary_busy')
         if reader is None:
             reader=self.account
         plan['reader_account']=reader
@@ -301,7 +331,9 @@ class SyncService:
             return SyncStep('deferred' if persisted else 'paused',lane,reason='public_scan_primary_restart')
 
         if reader!=self.account and slot is None:
-            # Busy/cooldown/removed helper: discard its account-relative cursor.
+            if role=='public' and self.auxiliary and any(x.account_id==reader for x in self.auxiliary.slots):
+                return SyncStep('busy',lane,reason='auxiliary_busy')
+            # Removed helper or legacy direct caller: discard its account-relative cursor.
             return await restart_primary()
         if slot:
             try:

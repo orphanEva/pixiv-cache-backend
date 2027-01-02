@@ -35,10 +35,12 @@ class V10Settings(BaseSettings):
     reclaim_originals: bool = False
     enable_secondary_images: bool = False
     request_interval_seconds: float = Field(2, ge=1, le=60)
+    global_request_interval_seconds: float | None = Field(None, ge=0, le=60)
     archive_workers: int = Field(2, ge=1, le=8)
     compression_workers: int = Field(4, ge=1, le=12)
     codec_threads: int = Field(2, ge=1, le=8)
     archive_capacity: int = Field(10000, ge=1, le=100000)
+    archive_low_watermark: int | None = Field(None, ge=0, le=99999)
     compression_capacity: int = Field(3000, ge=1, le=100000)
     secondary_image_min_free_gib: int = Field(2048, gt=0)
     all_image_min_free_gib: int = Field(1024, gt=0)
@@ -85,6 +87,8 @@ class V10Settings(BaseSettings):
             raise ValueError('Explicit non-root archive mount required')
         if not self.all_archive_min_free_gib < self.all_image_min_free_gib < self.secondary_image_min_free_gib:
             raise ValueError('Disk thresholds must be strictly ordered')
+        if self.archive_low_watermark is not None and self.archive_low_watermark>=self.archive_capacity:
+            raise ValueError('Archive low watermark must be below capacity')
         if self.reclaim_originals and not self.enable_compression:
             raise ValueError('Original reclaim requires compression rollout')
         if self.enable_secondary_images and not (self.enable_compression and self.reclaim_originals):
@@ -109,7 +113,7 @@ class V10Settings(BaseSettings):
             pixiv_primary_user_id=self.main_account_id,
             pixiv_rate_limit_prefix='pixiv:v10:rate',
             pixiv_request_interval_seconds=self.request_interval_seconds,
-            pixiv_global_request_interval_seconds=None,
+            pixiv_global_request_interval_seconds=(self.request_interval_seconds if self.global_request_interval_seconds is None else self.global_request_interval_seconds),
             pixiv_rate_limit_cooldown_seconds=300,
             pixiv_auth_failure_cooldown_seconds=300,
             download_timeout_seconds=120,

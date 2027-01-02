@@ -569,10 +569,18 @@ async def test_helper_incremental_author_cursor_and_authoritative_full_scan(sys)
         helpers.append((aid,SimpleNamespace(primary=False,client=client)))
     pool=AuxiliaryArchivePool(helpers)
     sys.service.auxiliary=pool
-    assert (await sys.service.step(sid)).outcome=='page'
+    assert await sys.service.classify(sid)=='public'
+    assert (await sys.service.step(sid,role='primary')).outcome=='role_changed'
+    assert (await sys.service.step(sid,role='public')).outcome=='page'
     state=(await read(sys,sid)).scan_state_json
     assert state['lanes']['own_novel']['plan']['reader_account']=='11'
-    assert (await sys.service.step(sid)).outcome=='page'
+    busy_slot=pool.acquire('11')
+    try:
+        assert (await sys.service.step(sid,role='public')).outcome=='busy'
+        assert (await read(sys,sid)).scan_state_json==state
+    finally:
+        pool.release(busy_slot)
+    assert (await sys.service.step(sid,role='public')).outcome=='page'
     assert (await read(sys,sid)).scan_state_json is None
     assert (await read(sys,sid)).frontier_json==original
     assert len(helpers[0][1].client.calls)==2 and not helpers[1][1].client.calls

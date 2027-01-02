@@ -592,3 +592,30 @@ async def test_profile_backfill_recovers_from_legacy_zero_cursor(system):
         assert (await s.get(Author,'1')).description=='bio'
         assert await s.get(Author,'0') is not None
         assert await s.get(Author,'0002') is not None
+
+
+async def test_scheduler_hands_public_job_to_consumer(system,monkeypatch):
+    from app.queues.v10_public_tasks import PublicTaskQueue
+    s=system
+    s.r.public_tasks=PublicTaskQueue(s.redis)
+    await s.r.set_sync_paused(False)
+    calls=[]
+    async def due(limit):return [1,2]
+    async def classify(sid):return 'public' if sid==1 else 'primary'
+    async def step(sid,role=None):
+        calls.append((sid,role))
+        return SimpleNamespace(outcome='page')
+    monkeypatch.setattr(s.r.sync,'due',due)
+    monkeypatch.setattr(s.r.sync,'classify',classify)
+    monkeypatch.setattr(s.r.sync,'step',step)
+    assert await s.r.sync_tick()==2
+    assert calls==[(2,'primary')]
+    assert not s.r.producer_idle
+    assert (await s.r.public_tasks.status())['queued']==1
+    assert (await s.r.public_tick()).outcome=='page'
+    assert calls==[(2,'primary'),(1,'public')]
+    assert (await s.r.public_tasks.status())['queued']==0
+    async def empty(limit):return []
+    monkeypatch.setattr(s.r.sync,'due',empty)
+    await s.r.sync_tick()
+    assert s.r.producer_idle

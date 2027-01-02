@@ -110,3 +110,12 @@ GET /health/live 和 GET /health/ready 不需要 API key。Ready 会检查
 MCP 独立遗留代码未改造，不属于本 HTTP 契约。
 
 上述接口尚未与旧前端联调，不要直接启动生产切换。
+
+### 调度状态（生产者 / 消费者）
+
+`GET /api/sync/status` 和 `GET /api/monitor` 增加
+`producer: {runnable,high,low,draining,idle}` 以及
+`public_queue: {queued,running,delayed,capacity}`（无辅助账号时为 null）。
+这些是附加字段，旧前端仍可读取原有队列状态。公共任务是作者资料及
+符合条件的增量作者扫描，不是作品归档队列。高水位暂停发现，低水位恢复；
+延迟任务计入队列容量但不计入 runnable。
