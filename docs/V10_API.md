@@ -57,6 +57,7 @@ Swagger 的 Authorize 使用 `X-API-Key`。健康检查之外的业务路由全�
 | 方法和路径 | 行为 |
 | --- | --- |
 | GET /api/auth/check | API key 校验，无远端 I/O |
+| GET /api/monitor | 实际执行账号、实时任务、各队列前 30 条及近期记录（limit 1–100） |
 | GET /api/sync/status | 同步/压缩队列、挂载、开关、辅助账号数量、间接图片放行原因 |
 | POST /api/sync/pause | 暂停新同步/归档消费，正在进行的工作按现有安全边界收尾 |
 | POST /api/sync/resume | 恢复同步；配置禁用或挂载不合格时 409 |

@@ -22,6 +22,7 @@ from app.core.pixiv_rate_limit import PixivRateLimiter, response_is_challenge
 from app.models.work import WorkType
 from app.clients.novel_images import safe_image_url, image_version_token
 from app.schemas.pixiv import RemoteSnapshot, UgoiraFrame
+from app.services.v10_monitor import update as monitor_update
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,7 @@ class LocalStorage:
         )]
 
     async def _write_novel_with_images(self, snapshot: RemoteSnapshot, target: Path) -> list[dict]:
+        monitor_update(phase="novel_body")
         files = self._write_novel(snapshot, target)
         if not snapshot.novel_text_version_token:
             return files
@@ -151,6 +153,7 @@ class LocalStorage:
                             or not asset.filename.startswith("novel-")):
                         continue
                     path = target / asset.filename
+                    monitor_update(phase="novel_images", filename=asset.filename, page_done=len(saved), page_total=len(snapshot.assets))
                     try:
                         sha, size = await self._download_stream(client, asset.url, path,
                             require_image=True, allowed_content_types=("image/jpeg", "image/png",
@@ -336,6 +339,7 @@ class LocalStorage:
         async with self._http_client() as client:
             for asset in snapshot.assets:
                 path = target / asset.filename
+                monitor_update(phase="downloading", filename=asset.filename, page_done=len(assets), page_total=len(snapshot.assets))
                 sha, size = await self._download_stream(
                     client, asset.url, path, require_image=True,
                     max_bytes=self.settings.max_asset_bytes,
@@ -343,6 +347,7 @@ class LocalStorage:
                 assets.append(self._asset(
                     asset.page_index, "image", path, sha, size, asset.url
                 ))
+                monitor_update(page_done=len(assets))
         return assets
 
     async def _write_ugoira(self, snapshot: RemoteSnapshot, target: Path) -> list[dict]:
@@ -356,6 +361,7 @@ class LocalStorage:
 
         assets: list[dict] = []
         async with self._http_client() as client:
+            monitor_update(phase="ugoira_zip",filename="original.zip")
             zip_path = target / "original.zip"
             zip_sha, zip_size = await self._download_stream(
                 client, snapshot.ugoira_zip_url, zip_path,
@@ -385,6 +391,7 @@ class LocalStorage:
                 ))
 
         await require_writer_alive()
+        monitor_update(phase="ugoira_frames",filename=None)
         frame_paths = await self._local_thread(
             self._extract_ugoira_frames, zip_path, snapshot.ugoira_frames, target / "frames"
         )

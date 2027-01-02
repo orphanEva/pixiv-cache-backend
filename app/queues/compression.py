@@ -85,6 +85,12 @@ return 1
 """
 
 
+# Dedicated reason hash is bounded by active IDs; keep archive Lua unchanged.
+COMPRESSION_ENQUEUE = ENQUEUE.replace("local n=redis.call", "redis.call('HDEL',KEYS[12],id); local n=redis.call",1)
+COMPRESSION_DEFER = DEFER.replace("return 1", "redis.call('HSET',KEYS[12],id,ARGV[6]); return 1")
+COMPRESSION_FINISH = FINISH.replace("return 1", "redis.call('HDEL',KEYS[12],id); return 1")
+
+
 @dataclass(frozen=True)
 class Claim:
     file_id: int
@@ -101,12 +107,12 @@ class CompressionQueue:
         self.lease_ms = lease_ms
         self.default_paused = default_paused
         # Same Redis cluster slot; deliberately never use old pixiv:* keys.
-        self.keys = [f'pixiv:v10:{{compression}}:{name}' for name in ('normal','backfill','active','running','seq','tokens','streak','paused','delayed','attempts','failed')]
+        self.keys = [f'pixiv:v10:{{compression}}:{name}' for name in ('normal','backfill','active','running','seq','tokens','streak','paused','delayed','attempts','failed','delay_reason')]
 
     async def enqueue(self, file_id: int, *, backfill=False):
         if type(file_id) is not int or file_id <= 0:
             raise ValueError('Expected positive local file ID')
-        result = await self.redis.eval(ENQUEUE, len(self.keys), *self.keys, str(file_id), 2 if backfill else 1, self.max_pending)
+        result = await self.redis.eval(COMPRESSION_ENQUEUE, len(self.keys), *self.keys, str(file_id), 2 if backfill else 1, self.max_pending)
         return result.decode() if isinstance(result,bytes) else result
 
     async def claim(self):
@@ -120,14 +126,14 @@ class CompressionQueue:
         return bool(await self.redis.eval(RENEW, len(self.keys), *self.keys, str(claim.file_id), claim.token, self.lease_ms))
 
     async def finish(self, claim, *, retry=False):
-        return bool(await self.redis.eval(FINISH, len(self.keys), *self.keys, str(claim.file_id), claim.token, '1' if retry else '0'))
+        return bool(await self.redis.eval(COMPRESSION_FINISH, len(self.keys), *self.keys, str(claim.file_id), claim.token, '1' if retry else '0'))
 
-    async def defer(self, claim, *, delay_ms, failure=False, hold_reason=None):
+    async def defer(self, claim, *, delay_ms, failure=False, hold_reason=None, detail=None):
         if not 1 <= delay_ms <= 86_400_000:
             raise ValueError('Invalid retry delay')
         reason = (hold_reason or '')[:64]
-        return bool(await self.redis.eval(DEFER,len(self.keys),*self.keys,str(claim.file_id),claim.token,
-                                          delay_ms,'1' if failure else '0',reason))
+        return bool(await self.redis.eval(COMPRESSION_DEFER,len(self.keys),*self.keys,str(claim.file_id),claim.token,
+                                          delay_ms,'1' if failure else '0',reason,(detail or reason)[:80]))
 
     async def retry_failed(self,file_id):
         if type(file_id) is not int or file_id<=0:
@@ -157,3 +163,23 @@ class CompressionQueue:
         a,b,c,p = await self.redis.zcard(self.keys[0]), await self.redis.zcard(self.keys[1]), await self.redis.zcard(self.keys[3]), await self.redis.get(self.keys[7])
         return {'normal':a,'backfill':b,'running':c,'delayed':await self.redis.zcard(self.keys[8]),
                 'failed':await self.redis.hlen(self.keys[10]),'paused':p not in ('0',b'0') if self.default_paused else p in ('1',b'1')}
+
+    async def details(self, limit=30):
+        if not 1 <= limit <= 100:
+            raise ValueError("Invalid monitor page size")
+        result={}
+        for state,index in (("normal",0),("backfill",1),("running",3),("delayed",8)):
+            rows=await self.redis.zrange(self.keys[index],0,limit-1,withscores=True)
+            items=[]
+            if rows:
+                ids=[key for key,_ in rows]
+                attempts=await self.redis.hmget(self.keys[9],ids)
+                reasons=await self.redis.hmget(self.keys[11],ids) if state=="delayed" else [None]*len(ids)
+                for (key,score),attempt,reason in zip(rows,attempts,reasons):
+                    item={"file_id":int(key),"attempts":int(attempt or 0)}
+                    if state=="delayed":
+                        item.update(retry_at=score/1000,reason=reason.decode() if isinstance(reason,bytes) else reason or None)
+                    elif state=="running":item.update(lease_until=score/1000)
+                    items.append(item)
+            result[state]=items
+        return result

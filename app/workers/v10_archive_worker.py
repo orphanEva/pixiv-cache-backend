@@ -12,6 +12,7 @@ from app.services.v10_download_admission import check_download
 from app.queues.v10_archive_dispatch import SyncControl,positive_id
 from app.repositories.v10_archive import ArchiveRepository,V10Conflict
 from app.repositories.v10_resource_status import ResourceLedger
+from app.services.v10_monitor import update
 
 logger=logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ class ArchiveWorker:
     async def run_one(self):
         claim=await self.queue.claim()
         if claim is None:return None
+        update(phase="local_check", pixiv_id=str(claim.pixiv_id), author_id=claim.author_id, work_type=claim.work_type)
         lost=False
         work,discovery=None,None
         async def guard():
@@ -79,7 +81,7 @@ class ArchiveWorker:
                 lost=True
         hb=asyncio.create_task(heartbeat())
         async def defer(reason,*,failure=False,delay=None):
-            result=await self.queue.defer(claim,delay_ms=delay or self.delay_ms,failure=failure)
+            result=await self.queue.defer(claim,delay_ms=delay or self.delay_ms,failure=failure,reason=reason)
             return WorkerResult('deferred' if result else 'lease_lost',reason)
         async def terminal(status,error_type,*,local):
             await self.ledger.failure(claim,status=status,error_type=error_type,local=local,guard=guard)
@@ -93,6 +95,7 @@ class ArchiveWorker:
             try:self.mount.check()
             except ArchiveStorageError:return await defer('mount_unavailable')
             work,discovery=await self._load(claim)
+            if work: update(title=work.title)
             # A local complete archive is allowed even when image downloads are
             # gated. It never needs auth or remote requests for compression handoff.
             recheck=bool(claim.recheck or (work and work.status!='active'))
@@ -128,6 +131,7 @@ class ArchiveWorker:
                 slot=self.auxiliary.acquire()
             if slot:
                 active_client,active_account=slot.archive.client,slot.account_id
+                update(phase="remote_detail", account_id=active_account)
                 auth_failed=False
                 try:
                     if positive_id(await active_client.get_authenticated_user_id())!=active_account:
@@ -147,6 +151,7 @@ class ArchiveWorker:
                 result=None
             if result is None:
                 active_client,active_account=self.client,self.account
+                update(phase="remote_detail" if work is None or recheck else "local_check", account_id=active_account if work is None or recheck else None)
                 if work is None or recheck:
                     if positive_id(await active_client.get_authenticated_user_id())!=active_account:
                         raise PixivAuthenticationError('Primary account mismatch')

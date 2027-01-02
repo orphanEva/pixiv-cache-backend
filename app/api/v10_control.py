@@ -28,6 +28,10 @@ def make_control_router(runtime, api_key):
     async def auth_check():
         return {'authenticated':True}
 
+    @ops.get('/api/monitor',tags=['monitor'])
+    async def monitor(limit:int=Query(30,ge=1,le=100)):
+        return await runtime.monitoring(limit)
+
     @ops.get('/api/sync/status',tags=['sync'])
     async def status():return await runtime.status()
 

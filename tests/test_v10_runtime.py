@@ -227,7 +227,11 @@ async def test_auxiliary_public_routing_and_primary_fallback(system):
         return await s.aq.enqueue(account_id=10,work_type='illust',pixiv_id=wid,author_id=1,public_confirmed=public,recheck=recheck)
     for wid in range(42,46):
         assert await add(wid)=='queued'
-        assert (await s.r.archive_tick()).outcome=='archived'
+        with s.r.monitor.scope("archive_0"):
+            result=await s.r.archive_tick()
+            assert result.outcome=='archived'
+            assert s.r.monitor.snapshot()['active'][0]['account_id']==str(wid-31)
+            s.r.monitor.finish('archive_0',result)
     assert [a.client.calls for _,a in helpers]==[1,1,1,1]
     assert s.client.calls==0
     assert await add(42)=='queued'
@@ -529,3 +533,20 @@ async def test_author_preferences_api_is_local_and_serialized(system):
             assert a.discovery_type=='legacy_unknown' and row.related_discovery_state=='not_requested'
         assert await s.r.control.paused()
         assert s.client.calls==0 and (await s.aq.status())['queued']==0
+
+async def test_monitor_requires_auth_and_reports_actual_account_fields(system):
+    s=system
+    app=create_app(s.r,api_key='a'*32,start_workers=False)
+    from app.services.v10_monitor import update as progress
+    with s.r.monitor.scope("archive_1"):
+        progress(phase="downloading",account_id="10",pixiv_id="42",page_done=1,page_total=3)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as c:
+            assert (await c.get('/api/monitor')).status_code==401
+            c.headers['X-API-Key']='a'*32
+            response=await c.get('/api/monitor')
+            assert response.status_code==200
+            data=response.json()
+            assert data['accounts'][0]['account_id']=='10'
+            assert data['accounts'][0]['tasks'][0]['pixiv_id']=='42'
+            assert data['archive']['running']==[]
+            assert (await c.get('/api/monitor?limit=101')).status_code==422

@@ -25,6 +25,7 @@ from app.repositories.v10_archive import ArchiveRepository, RegisteredFile, name
 from app.storage.transparent_storage import Asset
 from app.storage.v10_writer_guard import bind_writer, get_current_writer
 from app.services.v10_repair import RepairService
+from app.services.v10_monitor import update
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,7 @@ class ArchiveService:
                 return await self._result('already_archived', work, version, queue=True)
 
         await self._guard(lease)
+        update(phase="remote_detail")
         try:
             snapshot = await (self.client.get_novel_snapshot(pixiv_id) if kind == 'novel'
                               else self.client.get_illust_snapshot(pixiv_id))
@@ -205,6 +207,7 @@ class ArchiveService:
                     await self._guard(lease)
                     await session.commit()
             raise
+        update(title=snapshot.title, work_type=snapshot.work_type.value, page_total=len(snapshot.assets), page_done=0)
         if namespace(snapshot.work_type) != kind or snapshot.pixiv_id != pixiv_id:
             raise ValueError('Remote identity mismatch')
 
@@ -254,7 +257,9 @@ class ArchiveService:
         if before_download is not None:
             await before_download(snapshot)
         await self._guard(lease)
+        update(phase="materializing", version_no=number)
         folder, materialized = await self.materializer.materialize(snapshot, number)
+        update(phase="registering")
         if Path(folder) != target:
             raise ArchiveStorageError('Materializer returned an unexpected path')
         registered = [RegisteredFile.from_materialized(target, row) for row in materialized]

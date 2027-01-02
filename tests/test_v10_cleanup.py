@@ -72,6 +72,7 @@ def test_documented_v10_http_contract_and_openapi_security():
     spec=app.openapi()
     expected={
         '/api/auth/check':{'get'},
+        '/api/monitor':{'get'},
         '/api/sync/status':{'get'},
         '/api/sync/pause':{'post'},
         '/api/sync/resume':{'post'},

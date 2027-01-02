@@ -12,6 +12,7 @@ from sqlalchemy.orm import aliased
 from app.models.v10 import WorkVersion, WorkVersionFile
 from app.repositories.v10_archive import ArchiveRepository
 from app.storage.transparent_storage import Asset, TransparentStorage
+from app.services.v10_monitor import update
 
 
 class ReclaimDeferred(Exception):pass
@@ -111,6 +112,7 @@ class CompressionService:
         claim = await self.queue.claim()
         if claim is None:
             return None
+        update(phase="compression_lookup", file_id=claim.file_id)
         lost=False
         async def heartbeat():
             nonlocal lost
@@ -138,6 +140,9 @@ class CompressionService:
             if asset is None:
                 result = 'missing_registration'
             else:
+                parts=asset.version_dir.parts
+                update(phase="compressing", filename=Path(asset.file_path).name, bytes_original=asset.original_size,
+                       work_type=asset.work_type, pixiv_id=parts[-3] if len(parts)>3 and parts[-2]=="versions" and parts[-3].isdigit() else None)
                 existing=self.allow_reclaim and await asyncio.to_thread(self.storage.has_committed,asset)
                 try:
                     if existing:
@@ -148,7 +153,8 @@ class CompressionService:
                     else:
                         reason=await self.admission(asset) if self.admission else None
                         if reason:
-                            return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms) else 'lease_lost'
+                            update(reason=reason)
+                            return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms,detail=reason) else 'lease_lost'
                         task=asyncio.create_task(asyncio.to_thread(self.storage.compress,asset,remove_original=False))
                         result=await asyncio.shield(task)
                         if self.allow_reclaim and result in ('compressed','already_compressed'):
@@ -157,17 +163,26 @@ class CompressionService:
                 except asyncio.CancelledError:
                     if task:await task
                     raise
+            if asset is not None and result in ("compressed","already_compressed","reclaimed"):
+                # The verified payload is named after the original file.
+                try:
+                    size=(asset.version_dir / (asset.file_path + ".jxl")).stat().st_size
+                    update(bytes_compressed=size)
+                except OSError:
+                    pass
             if not await self.queue.finish(claim):
                 return 'lease_lost'
             return result
         except ReclaimDeferred:
-            return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms) else 'lease_lost'
+            update(reason="reclaim_deferred")
+            return 'deferred' if await self.queue.defer(claim,delay_ms=self.retry_delay_ms,detail="reclaim_deferred") else 'lease_lost'
         except Exception as exc:
+            update(phase="compression_error",reason=type(exc).__name__)
             # Originals remain intact if validation failed before deletion. Bound retries, hold failure IDs for
             # explicit inspection/retry without allowing them to vanish.
             held=claim.attempts+1>=self.max_attempts
             saved=await self.queue.defer(claim,delay_ms=min(86_400_000,self.retry_delay_ms*2**claim.attempts),
-                                         failure=True,hold_reason=type(exc).__name__ if held else None)
+                                         failure=True,hold_reason=type(exc).__name__ if held else None,detail=type(exc).__name__)
             return ('held_failure' if held else 'deferred') if saved else 'lease_lost'
         finally:
             hb.cancel()

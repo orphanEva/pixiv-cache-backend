@@ -102,4 +102,6 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
 
 
 def create_production_app():
+    from app.services.v10_monitor import configure_logging
+    configure_logging()
     return build_app(V10Settings())

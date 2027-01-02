@@ -30,6 +30,7 @@ from app.storage.v10_avatar import AvatarStorage
 from app.workers.v10_archive_worker import ArchiveWorker
 from app.services.v10_auxiliary import AuxiliaryArchivePool
 from app.services.v10_recheck import RecheckService
+from app.services.v10_monitor import RuntimeMonitor, update
 
 logger=logging.getLogger(__name__)
 BINDING_KEY='pixiv:v10:runtime:binding'
@@ -75,6 +76,7 @@ class V10Runtime:
         self.tasks=[]
         self.stop_event=asyncio.Event()
         self.initialized=False
+        self.monitor=RuntimeMonitor()
 
     async def initialize(self):
         # No calls to Pixiv or DDL. Fail before starting any worker.
@@ -129,14 +131,18 @@ class V10Runtime:
         ids=await self.sync.due(limit=8)
         for sid in ids:
             if self.stop_event.is_set() or await self.control.paused():break
-            try:await self.sync.step(sid)
-            except (PixivAuthError,PixivAuthenticationUnavailableError):
+            update(phase="sync", account_id=self.account_id, subscription_id=sid)
+            try:
+                result=await self.sync.step(sid)
+                self.monitor.finish("sync", result)
+            except (PixivAuthError,PixivAuthenticationUnavailableError) as exc:
+                self.monitor.finish("sync", exc=exc)
                 await self.control.set_paused(True)
                 break
             except Exception as exc:
                 # Per-subscription backoff was persisted by service; leave the
                 # cursor untouched and continue other subscriptions.
-                logger.warning('v10_sync_step_failed',extra={'subscription_id':sid,'error_type':type(exc).__name__})
+                self.monitor.finish('sync', exc=exc)
         return len(ids)
 
     async def recheck_tick(self):
@@ -200,13 +206,14 @@ class V10Runtime:
                 state={'cursor':None,'next_pass':time.time()+self.backfill_interval}
                 result=None
             else:
+                update(phase="profile", account_id=self.account_id, author_id=str(ids[0]))
                 try:result=await self.profiles.refresh(ids[0])
                 except (PixivAuthError,PixivAuthenticationUnavailableError):
                     await self.control.set_paused(True)
                     return None
                 except Exception as exc:
                     # Missing profile remains discoverable in the next pass.
-                    logger.warning('v10_profile_backfill_failed',extra={'author_id':ids[0],'error_type':type(exc).__name__})
+                    self.monitor.finish('profile_backfill', exc=exc)
                     result=None
                 if await self.control.paused():return None
                 state={'cursor':ids[0],'next_pass':0}
@@ -217,9 +224,13 @@ class V10Runtime:
 
     async def _loop(self,name,fn):
         while not self.stop_event.is_set():
-            try:await fn()
-            except Exception as exc:
-                logger.warning('v10_worker_tick_failed',extra={'worker':name,'error_type':type(exc).__name__})
+            with self.monitor.scope(name):
+                try:
+                    result=await fn()
+                    self.monitor.finish(name, result)
+                except Exception as exc:
+                    self.monitor.finish(name, exc=exc)
+            await self.monitor.flush(self.redis)
             try:await asyncio.wait_for(self.stop_event.wait(),timeout=self.poll_seconds)
             except TimeoutError:pass
 
@@ -241,6 +252,20 @@ class V10Runtime:
             await asyncio.gather(*self.tasks,return_exceptions=True)
             self.tasks=[]
         await self.library.statistics.close()
+
+    async def monitoring(self, limit=30):
+        snapshot=self.monitor.snapshot()
+        snapshot["recent"]=await self.monitor.history(self.redis)
+        accounts=[{"account_id": self.account_id, "role": "primary", "auth_cooldown": None}]
+        for slot in (self.archive_worker.auxiliary.slots if self.archive_worker.auxiliary else []):
+            accounts.append({"account_id":slot.account_id,"role":"auxiliary",
+                             "auth_cooldown":round(max(0,slot.retry_after-time.monotonic()),1)})
+        for account in accounts:
+            account["tasks"]=[row for row in snapshot["active"] if row.get("account_id")==account["account_id"]]
+        snapshot["accounts"]=accounts
+        snapshot["archive"]=await self.archive_worker.queue.details(limit)
+        snapshot["compression"]=await self.compression.queue.details(limit)
+        return snapshot
 
     async def status(self):
         try:self.mount.check();mounted=True

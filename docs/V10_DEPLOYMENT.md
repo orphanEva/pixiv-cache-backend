@@ -452,3 +452,20 @@ It uses the existing subscription lease and SQL row lock, does not fabricate
 follow evidence, never calls Pixiv and does not purge already dispatched jobs.
 Editing preferences is a deliberate database mutation; do not exercise PATCH
 against production during a read-only rehearsal. No schema changes.
+
+## V10.1 runtime monitoring (no migration)
+
+The authenticated GET /api/monitor?limit=30 reports actual active work and
+account assignment from the single runtime process (not from the primary
+queue-owner ID), plus bounded lists of ready/running/delayed queue entries.
+Delay reasons are stored with fenced queue state. Old delayed entries may have
+no recorded reason; their existing leases, attempts and scheduling remain.
+Live progress is per completed page, not an estimated byte percentage.
+Existing archived work checks need not use an account. Compression reports
+local file IDs and measured payload sizes after successful publication.
+Recent events are limited to 200, persisted best-effort in the dedicated V10
+Redis DB with a 24-hour inactivity TTL; telemetry failure does not fail a job.
+Active state resets on restart, queue state does not. Log errors include class,
+numeric driver error (if present), and stack file/line/function only, not
+arbitrary exception strings or SQL values. Repeated identical worker errors
+are coalesced for 30 seconds. No schema, credentials or deployment flags change.

@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import and_, select, tuple_
+from app.services.v10_monitor import update as monitor_update
 from app.core.errors import PixivAuthenticationError, PixivAuthenticationUnavailableError, PixivAuthError, PixivRemoteError, PixivUnavailableError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
@@ -229,6 +230,7 @@ class SyncService:
         state['rotation'] += 1
         uid = int(row.target_id) if row.type == 'author' else int(self.account)
         restrict = row.restrict_mode if row.type != 'author' else 'public'
+        monitor_update(phase=lane, author_id=str(uid) if row.type=="author" else None)
         if lane == 'profile':
             try:
                 result = await self.profiles.refresh(uid)

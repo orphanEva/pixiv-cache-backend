@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from sqlalchemy import select, update
+from app.services.v10_monitor import update as monitor_update
 from app.core.errors import PixivAuthenticationError, PixivUnavailableError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
@@ -88,6 +89,7 @@ class SeriesSyncService:
             if row.account_id and row.account_id!=self.account:
                 raise PixivAuthenticationError('Series subscription account mismatch')
             sig=self._signature(row)
+            monitor_update(phase=row.type, pixiv_id=str(row.target_id) if row.type.endswith("_series") else None)
         if await self.control.paused():return SeriesStep('paused')
         await self._identity()
         state=deepcopy(row.scan_state_json)
