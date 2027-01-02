@@ -48,12 +48,17 @@ def mock(route):
         return route.fulfill(status=200,content_type="image/png",body=PNG)
     if p=="/api/auth/check": return send({"authenticated":True})
     if p=="/api/sync/status": return send(sync)
+    if p=="/api/sync/remote/acknowledge":
+        assert sync["sync_paused"] and req.post_data_json=={"reason":"challenge","reviewed":True}
+        sync.update(remote_requests={"state":"ready","reason":None,"shared_cooldown_ms":0},sync_state="user_paused")
+        return send(sync["remote_requests"])
     if p=="/api/monitor":
         active=dict(worker="archive_1",phase="downloading",account_id="11",pixiv_id="456",
                     work_type="manga",title="运行中的漫画",page_done=3,page_total=9,elapsed_seconds=5)
         compressed=dict(worker="compression_0",phase="compressing",file_id=44,filename="4.png",
                         work_type="manga",bytes_original=2000000,elapsed_seconds=2)
         return send(dict(observed_at=1800000000,active=[active,compressed],
+            remote_requests=sync.get("remote_requests"),sync_state=sync.get("sync_state"),
             accounts=[dict(account_id="10",role="primary",auth_cooldown=None,tasks=[]),
                       dict(account_id="11",role="auxiliary",auth_cooldown=0,tasks=[active])],
             archive=dict(running=[dict(key="10:illust:456",pixiv_id="456",work_type="manga",attempts=0)],
@@ -63,7 +68,9 @@ def mock(route):
             recent=[dict(event_id="e1",worker="compression_1",outcome="compressed",file_id=45,
                          finished_at=1800000000,elapsed_seconds=4,bytes_original=2000000,bytes_compressed=1000000)]))
     if p in ("/api/sync/pause","/api/sync/resume"):
-        sync["sync_paused"]=p.endswith("pause");return send({"paused":sync["sync_paused"]})
+        sync["sync_paused"]=p.endswith("pause")
+        if sync.get("remote_requests",{}).get("state")!="manual_pause":sync["sync_state"]="user_paused" if sync["sync_paused"] else "running"
+        return send({"paused":sync["sync_paused"]})
     if p=="/api/library/authors": return send({"items":[author],"next_cursor":None})
     if p=="/api/library/authors/19": return send(author)
     if p=="/api/sync/authors/19": return send({"author_id":"19","subscriptions":[prefs]})
@@ -122,6 +129,19 @@ def main():
             expect(page.get_by_text("间接作者图片未开放",exact=False)).to_be_visible()
             page.get_by_role("button",name="一键暂停同步").click();expect(page.get_by_role("button",name="恢复同步")).to_be_visible()
             page.get_by_role("button",name="恢复同步").click();expect(page.get_by_role("button",name="一键暂停同步")).to_be_visible()
+            # Remote challenge: normal resume disabled; explicit local acknowledgment
+            # requires paused sync + drained remote work, and does not resume sync.
+            sync.update(sync_paused=True,sync_state="challenge_paused",remote_requests={"state":"manual_pause","reason":"challenge","shared_cooldown_ms":0})
+            sync["archive_queue"]["running"]=0
+            page.get_by_role("button",name="刷新",exact=True).click()
+            expect(page.get_by_role("heading",name="远端验证暂停")).to_be_visible()
+            expect(page.get_by_role("button",name="恢复同步")).to_be_disabled()
+            page.get_by_role("button",name="确认已处理远端暂停").click()
+            expect(page.get_by_role("heading",name="已暂停")).to_be_visible()
+            expect(page.get_by_role("button",name="恢复同步")).to_be_enabled()
+            page.get_by_role("button",name="恢复同步").click()
+            expect(page.get_by_role("heading",name="运行中")).to_be_visible()
+
             page.get_by_role("button",name="作者",exact=True).click();page.get_by_role("button",name="测试作者",exact=False).click()
             expect(page.get_by_text("测试简介")).to_be_visible();page.get_by_label("启用自动同步").click();expect(page.get_by_label("启用自动同步")).to_be_checked()
             page.get_by_role("button",name="小说作品").click();page.get_by_role("button",name="测试小说",exact=False).click()

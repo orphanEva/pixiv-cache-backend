@@ -1,6 +1,7 @@
 <script setup>
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue'
 import {api} from './api'
+import {accountState} from './runtime-state'
 const props=defineProps({mode:{type:String,default:'archive'}})
 const snapshot=ref(null), error=ref(''), busy=ref(false), lane=ref('running')
 let timer, controller, disposed=false
@@ -11,7 +12,7 @@ const recent=computed(()=>(snapshot.value?.recent??[]).filter(t=>archive.value?!
 const queued=computed(()=>snapshot.value?.[props.mode]?.[lane.value]??[])
 const phases={local_check:'检查本地归档',remote_detail:'获取远端详情',materializing:'归档文件',registering:'提交归档记录',downloading:'下载图片',novel_body:'写入小说正文',novel_images:'下载内嵌图片',ugoira_zip:'下载动图 ZIP',ugoira_frames:'处理动图帧',sync:'读取订阅',profile:'同步作者资料',following:'同步主账号关注',related_following:'发现间接作者',own_novel:'扫描作者小说',own_illust:'扫描作者图片',bookmark_novel:'扫描收藏小说',bookmark_illust:'扫描收藏图片',novel_series:'同步小说合集',manga_series:'同步漫画合集',followed_series:'同步追更',watchlist:'同步追更',compression_lookup:'查询文件',compressing:'编码及验证',compression_error:'压缩异常'}
 const outcomes={archived:'新归档',already_archived:'复用已有文件',updated:'新增版本',unchanged:'无更新',repaired:'已修复',deferred:'暂缓',recorded_failure:'记录异常',retry_exhausted:'重试耗尽',compressed:'压缩成功',already_compressed:'已压缩',reclaimed:'原图已回收',insufficient_saving:'收益不足',held_failure:'挂起失败',error:'执行异常',page:'扫描一页',complete:'完成',cooldown:'冷却中',lease_lost:'租约失效'}
-const reasons={secondary_images_not_ready:'间接作者图片未开放',secondary_compression_paused:'压缩队列暂停',secondary_compression_full:'压缩队列满',secondary_compression_failed:'存在挂起压缩失败',disk_pause_secondary_images:'磁盘余量不足（间接图片）',disk_pause_images:'磁盘余量不足（图片）',disk_pause_all:'磁盘余量不足（全部）',paused:'同步暂停',mount_unavailable:'挂载不可用',authentication_unavailable:'主账号认证异常',auxiliary_authentication_unavailable:'辅助账号认证异常',account_mismatch:'账号不匹配',reclaim_deferred:'暂缓原图回收'}
+const reasons={secondary_images_not_ready:'间接作者图片未开放',secondary_compression_paused:'压缩队列暂停',secondary_compression_full:'压缩队列满',secondary_compression_failed:'存在挂起压缩失败',disk_pause_secondary_images:'磁盘余量不足（间接图片）',disk_pause_images:'磁盘余量不足（图片）',disk_pause_all:'磁盘余量不足（全部）',paused:'同步暂停',mount_unavailable:'挂载不可用',authentication_unavailable:'主账号认证暂时不可用',authentication_failed:'主账号认证失败',remote_requests_paused:'远端请求暂停',auxiliary_authentication_unavailable:'辅助账号认证异常',account_mismatch:'账号不匹配',reclaim_deferred:'暂缓原图回收'}
 const kinds={illust:'插画',manga:'漫画',novel:'小说',ugoira:'动图'}
 const phase=t=>phases[t.phase]??t.phase??'准备中'
 const result=t=>outcomes[t.outcome]??t.outcome??'—'
@@ -20,6 +21,7 @@ const duration=t=>Math.round(t.elapsed_seconds??0)+' 秒'
 const fmtTime=n=>n?new Date(n*1000).toLocaleString():'—'
 const fmtBytes=n=>n==null?'—':(n/1048576).toFixed(2)+' MiB'
 const saving=t=>t.bytes_original>0&&t.bytes_compressed!=null?((1-t.bytes_compressed/t.bytes_original)*100).toFixed(1)+'%':'—'
+const accountBadge=a=>accountState(a,snapshot.value?.remote_requests,snapshot.value?.sync_state)
 const accountName=id=>{const a=snapshot.value?.accounts?.find(x=>x.account_id===id);return !id?'未分配 / 本地处理':a?.role==='primary'?'主账号 '+id:'辅助账号 '+id}
 const target=t=>t.title|| (t.pixiv_id?'作品 '+t.pixiv_id:t.author_id?'作者 '+t.author_id:t.subscription_id?'订阅 #'+t.subscription_id:t.file_id?'文件 #'+t.file_id:t.worker)
 function liveFor(t){return active.value.find(a=>archive.value?a.pixiv_id===String(t.pixiv_id)&&a.work_type===t.work_type:a.file_id===t.file_id)}
@@ -43,9 +45,9 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);controller?.abort()})
     <h3 v-if="archive">账号运行状态</h3>
     <div v-if="archive" class="monitor-accounts">
       <div v-for="(a,i) in snapshot.accounts" :key="a.account_id" class="panel monitor-account">
-        <div class="monitor-line"><strong>{{a.role==='primary'?'主账号':'辅助账号 '+i}}</strong><span :class="a.tasks.length?'ok':a.auth_cooldown?'error':'muted'">{{a.tasks.length?'处理中':a.auth_cooldown?'认证冷却':'空闲'}}</span></div>
+        <div class="monitor-line"><strong>{{a.role==='primary'?'主账号':'辅助账号 '+i}}</strong><span :class="accountBadge(a)[1]">{{accountBadge(a)[0]}}</span></div>
         <small class="muted">{{a.account_id}}</small>
-        <p v-if="a.auth_cooldown" class="muted">冷却剩余 {{Math.ceil(a.auth_cooldown)}} 秒</p>
+        <p v-if="a.auth_cooldown" class="muted">账号认证冷却剩余 {{Math.ceil(a.auth_cooldown)}} 秒</p>
         <div v-for="t in a.tasks" :key="t.worker" class="monitor-account-task"><strong>{{target(t)}}</strong><small class="block">{{phase(t)}} · {{duration(t)}}</small></div>
       </div>
     </div>
