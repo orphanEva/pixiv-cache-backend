@@ -9,6 +9,7 @@ services:
     image: pixiv-cache-backend:v10
     env_file: .env.v10
     environment:
+      V10_STORAGE_ROOT: /data/pixiv
       V10_MOUNT_POINT: /data/pixiv
     init: true
     restart: "no"

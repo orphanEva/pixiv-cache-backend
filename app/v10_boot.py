@@ -42,8 +42,8 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
         raise RuntimeError('JPEG XL tools are missing')
     if not shutil.which('ffmpeg'):
         raise RuntimeError('FFmpeg is missing')
-    legacy=settings.adapter_settings()
-    legacy.storage_root=mount.root
+    adapter=settings.adapter_settings()
+    adapter.storage_root=mount.root
     client_redis=redis_factory(settings.redis_url.get_secret_value(),decode_responses=True,
                         socket_connect_timeout=5,socket_timeout=10,health_check_interval=30)
     engine=engine_factory(settings.database_url.get_secret_value(),pool_pre_ping=True,
@@ -52,10 +52,10 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
     sessions=async_sessionmaker(engine,expire_on_commit=False)
     # Use a stable non-secret identity, not the rotating token; share App/Web/CDN pacing.
     limiter=PixivRateLimiter(client_redis,credential='v10-primary:'+settings.main_account_id,
-                             interval_seconds=settings.request_interval_seconds,settings=legacy)
-    client=client_factory(rate_limiter=limiter,refresh_token=legacy.pixiv_refresh_token,
-                         cookie=legacy.pixiv_cookie,expected_user_id=settings.main_account_id,settings=legacy)
-    materializer=storage_factory(settings=legacy,rate_limiter=limiter,mount_guard=mount)
+                             interval_seconds=settings.request_interval_seconds,settings=adapter)
+    client=client_factory(rate_limiter=limiter,refresh_token=adapter.pixiv_refresh_token,
+                         cookie=adapter.pixiv_cookie,expected_user_id=settings.main_account_id,settings=adapter)
+    materializer=storage_factory(settings=adapter,rate_limiter=limiter,mount_guard=mount)
     http=materializer.create_http_client()
     materializer.shared_http_client=http
     auxiliary=[]
@@ -63,10 +63,10 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
     for profile in settings.auxiliary_accounts:
         helper_limiter=PixivRateLimiter(client_redis,account_id=profile.user_id,
             shared_identity='v10-primary:'+settings.main_account_id,interval_seconds=settings.request_interval_seconds,
-            settings=legacy)
+            settings=adapter)
         helper=client_factory(rate_limiter=helper_limiter,refresh_token=profile.refresh_token.get_secret_value(),
-            cookie='',expected_user_id=profile.user_id,public_only=True,settings=legacy)
-        helper_materializer=storage_factory(settings=legacy,rate_limiter=helper_limiter,mount_guard=mount)
+            cookie='',expected_user_id=profile.user_id,public_only=True,settings=adapter)
+        helper_materializer=storage_factory(settings=adapter,rate_limiter=helper_limiter,mount_guard=mount)
         helper_http=helper_materializer.create_http_client()
         helper_materializer.shared_http_client=helper_http
         auxiliary.append((profile.user_id,helper,helper_materializer))

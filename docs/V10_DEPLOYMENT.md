@@ -1,11 +1,16 @@
 # V10 deployment preparation (not a cutover instruction)
 
 Use only the independent V10 branch until all release gates pass. Do not run
-the old default Compose file against the migrated database. Do not delete the
+any V9 Compose file against the migrated database. Do not delete the
 old database, Redis DB, archive metadata or images. The new process does not
 perform migrations, initialize tables, clear Redis, or mutate Pixiv bookmarks/follows.
 
 ## Configuration
+
+The optional offline command `python -m scripts.check_v10_config` validates
+only the effective V10 settings, prints a redacted summary and never connects
+to remote services or checks the mounted disk. The example comments list the
+defaults for optional performance controls; copy only the settings you need.
 
 Copy `.env.v10.example` to `.env.v10` with mode 0600. Fill in the new MySQL
 database URL (e.g. `pixiv_archive_v2`), unused nonzero Redis DB URL, primary Pixiv
@@ -15,7 +20,7 @@ be committed. Keep both enable flags false. The primary account alone discovers 
 status. Optional `V10_AUXILIARY_ACCOUNTS` JSON array accepts up to eight distinct
 account IDs and refresh tokens, e.g.
 ```dotenv
-V10_AUXILIARY_ACCOUNTS=[{"user_id":"123","refresh_token":"token"},{"user_id":"456","refresh_token":"token2"}]
+V10_AUXILIARY_ACCOUNTS=[{"user_id":"123","refresh_token":"token1"},{"user_id":"456","refresh_token":"token2"},{"user_id":"789","refresh_token":"token3"},{"user_id":"987","refresh_token":"token4"}]
 V10_ARCHIVE_WORKERS=5
 ```
 Each helper is archive-only, without a Web cookie. A fresh work must be explicitly
@@ -85,8 +90,10 @@ do not enable until real-codec, isolated deployment and explicit release checks
 have passed. When enabled with compression, startup rejects failed real-codec
 acceptance and fresh Redis still starts the queue paused.
 
-The legacy frontend is not yet adapted to the V10 API; not all old endpoints
-are implemented. The old branch and default Compose are preserved.
+The legacy frontend is not yet adapted to the V10 API. The archived V9 branch
+is preserved; the development branch default Dockerfile and Compose now also
+point at V10. Always specify the explicit V10 Compose file to avoid loading
+a local legacy docker-compose.override.yml.
 
 ## Release gates still open
 
@@ -354,3 +361,23 @@ retracted. No multi-range response, no changes to DDL, hash semantics,
 Pixiv sync, Redis or production archive. The browser must send the existing
 API key for every media request; native video playback through the frontend
 proxy and real-codec/live storage latency are not yet verified.
+
+
+## Checkpoint 15: release-boundary cleanup
+
+The default deployment files now match the explicit V10 files. The old V9
+HTTP application, obsolete API/service/worker modules, V9-only test suites
+and operator scripts were removed; their history is preserved in Git. The
+old SQL remains historical migration input, never the default. The only
+production settings entrypoint is V10Settings; the old adapter fallback
+config is reduced and no longer reads .env. V9 ORM definitions were
+retired, retaining only shared work enums. The control router and shared
+HTTP authentication dependency are now separated from ASGI assembly, with
+a no-I/O /api/auth/check route. Existing V10 endpoint paths are unchanged.
+The MCP adapter, its independent image and its tests were not modified;
+V10 does not implement its old server contract.
+
+CI is switched to V10 build and test targets, including a disposable
+MySQL 8.0.22/Redis job and codec tools. CI execution and actual production
+cutover remain separate gates. Never use old local override files or
+delete MySQL/Redis/archives during preparation.

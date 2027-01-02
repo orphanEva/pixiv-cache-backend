@@ -1,8 +1,8 @@
 """V10 local library router factory. Not mounted in the legacy V9 app."""
 from typing import Literal
 from subprocess import SubprocessError
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, Request
-from app.core.security import authorized
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
+from app.api.v10_auth import require_api_key
 from app.core.errors import ArchiveStorageError
 from app.services.v10_library import LibraryService, MediaDenied
 from app.services.v10_media import MediaBusy
@@ -18,10 +18,7 @@ def page(items, limit, key='id'):
 
 
 def make_library_router(service: LibraryService, api_key: str):
-    async def auth(x_api_key: str | None = Header(default=None)):
-        if len(api_key)<32:raise HTTPException(503,'API key not configured')
-        if not authorized(api_key,x_api_key):raise HTTPException(401,'Invalid API key')
-    router=APIRouter(dependencies=[Depends(auth)],tags=['v10-library'])
+    router=APIRouter(dependencies=[Depends(require_api_key(api_key))],tags=['v10-library'])
 
     @router.get('/api/library/works')
     async def works(kind: Kind, before_id: int | None=Query(None,gt=0),limit:int=Query(30,ge=1,le=200),q:str|None=Query(None,max_length=255),author_id:str|None=None,tag:str|None=Query(None,max_length=128),tag_id:int|None=Query(None,gt=0),status:Status|None=None):

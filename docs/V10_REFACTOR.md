@@ -121,3 +121,26 @@ cleanup protect the read path. No WebSocket, schema or production changes.
 Frontend proxy, real codec and live playback remain deployment gates.
 
 Checkpoint 14 selected V10 + legacy adapter regression: 166 passed, 1 real-codec test skipped; final streaming test module: 15 passed (including two additional cases for PNG ranges and response cleanup). Isolated SQLite and fake Redis, no production requests.
+
+
+### Checkpoint 15: retire V9 runtime and consolidate configuration
+
+Remove unreachable V9 API / worker / service layer and its exclusive tests
+and scripts; keep Git history, legacy SQL/documents for migration tracing
+and unchanged MCP adapter. Retire old ORM classes and unused adapter
+settings. Default container builds now run V10, while explicit V10 Compose
+remains the safe operator command. Split out control router and shared
+auth dependency; restore no-I/O API key check. New offline configuration
+preflight validates primary + helper profiles without printing credentials.
+CI now targets V10 disposable storage, real-codec and container tests.
+No DDL, Redis key layouts, archive paths, compression policy, remote master
+or MCP branch changes; no production deployment.
+
+Checkpoint 15 local test accounting: complete remaining suite collected 407
+tests (402 passed, 3 failed on the initial run, 2 skipped). All three failed
+cases passed on targeted reruns: MCP's two subprocess tests require the
+native dependency virtual environment; the new route inventory test now
+uses OpenAPI paths. Final targeted runs: MCP server 8 passed and V10 cleanup
++ boot 24 passed. Thus 405 distinct cases passed across runs, two skipped
+(real JXL tools and optional real services). Real FFmpeg offline conversion
+passed. Docker/MySQL/Redis/codec CI job not run locally.
