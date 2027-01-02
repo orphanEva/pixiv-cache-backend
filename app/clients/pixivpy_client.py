@@ -671,8 +671,6 @@ class PixivPyClient(PixivClient):
 
     async def get_author_profile(self, user_id: int) -> AuthorProfile:
         """Read public basic user information; do not fetch remote statistics."""
-        if self.public_only:
-            raise PixivAuthError('Author profile sync requires primary client')
         if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
             raise ValueError('Invalid author ID')
         response = to_dict(await self._call(self.api.user_detail, user_id))
@@ -808,7 +806,7 @@ class PixivPyClient(PixivClient):
             author_id = int(author) if not isinstance(author, bool) and str(author).isdigit() and int(author) > 0 else None
             items.append(
                 DiscoveredWork(
-                    public_confirmed=(not self.public_only and type(raw.get("restrict")) is int
+                    public_confirmed=(type(raw.get("restrict")) is int
                                       and raw["restrict"] == 0 and raw.get("visible") is True),
                     author_id=author_id,
                     title=str(raw.get("title") or "")[:255] or None,

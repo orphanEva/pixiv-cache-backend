@@ -273,3 +273,33 @@ async def test_profile_backfill_preserves_exact_legacy_keys(sys):
     async with sys.sessions() as s:
         assert await s.get(Author,'0') is not None
         assert await s.get(Author,'0002') is not None
+
+
+async def test_profile_public_reader_shared_pool_and_auth_failure(sys):
+    from unittest.mock import AsyncMock
+    from app.services.v10_auxiliary import AuxiliaryArchivePool,AuxiliaryReadDeferred
+    from app.services.v10_monitor import RuntimeMonitor
+    async with sys.sessions() as s:
+        await ArchiveRepository(s).author(11)
+        await s.commit()
+    helper=Client()
+    helper.account=99
+    helper.public_only=True
+    helper.profile.avatar_url=None
+    helper.get_author_profile=AsyncMock(return_value=helper.profile)
+    sys.client.get_author_profile=AsyncMock(side_effect=AssertionError('primary used'))
+    pool=AuxiliaryArchivePool([(99,SimpleNamespace(primary=False,client=helper))])
+    service=AuthorProfileService(sys.sessions,sys.redis,sys.client,AvatarStorage(sys.root),
+                                 main_account_id=10,disk_policy=sys.policy,auxiliary=pool)
+    monitor=RuntimeMonitor()
+    with monitor.scope('profile'):
+        assert (await service.refresh(11)).outcome=='updated'
+        assert monitor.active['profile']['account_id']=='99'
+    helper.get_author_profile.assert_awaited_once_with(11)
+    assert pool.status()['busy']==0
+    helper.account=98
+    with pytest.raises(AuxiliaryReadDeferred):
+        await service.refresh(11)
+    assert pool.status()['auth_cooldown']==1
+    assert not await sys.control.paused()
+    sys.client.get_author_profile.assert_not_awaited()

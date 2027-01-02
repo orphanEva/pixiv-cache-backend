@@ -97,6 +97,7 @@ async def test_boot_isolated(volume,monkeypatch,dirty):
     assert client.rate_limiter.key.startswith('pixiv:v10:rate:')
     slots=runtime.archive_worker.auxiliary.slots
     assert len(slots)==4
+    assert runtime.profiles.auxiliary is runtime.sync.auxiliary is runtime.archive_worker.auxiliary
     assert all(x.archive.client.rate_limiter.global_key==client.rate_limiter.global_key for x in slots)
     assert len({x.archive.client.rate_limiter.auth_key() for x in slots})==4
     async def no_remote(*a,**k):raise AssertionError('Unexpected remote call')

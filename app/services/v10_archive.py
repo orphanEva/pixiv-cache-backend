@@ -1,7 +1,7 @@
 """V10 archive orchestration; injected dependencies, no implicit deployment.
 
 Existing archives are a local-only fast path. Remote recheck is explicit and
-primary-account only for an existing identity. A committed immutable version
+primary-account confirmation for negative results; explicitly public positive checks may use a helper. A committed immutable version
 is never overwritten to repair missing files. Uncertain publishes are left
 for reconciliation; do not delete or quarantine them automatically.
 """
@@ -126,7 +126,9 @@ class ArchiveService:
             await session.commit()
         return await self._result(outcome, work, version, queue=True, status='active')
 
-    async def archive(self, kind, pixiv_id, *, recheck=False, before_download=None, repair=False, claim_guard=None):
+    async def archive(self, kind, pixiv_id, *, recheck=False, before_download=None, repair=False, claim_guard=None, public_recheck=False):
+        if public_recheck and (self.primary or not recheck or repair or before_download is None or not getattr(self.client,'public_only',False)):
+            raise PrimaryArchiveRequired('Public recheck requires guarded auxiliary client')
         if repair and (not recheck or not self.primary):
             raise PrimaryArchiveRequired("Repair requires explicit primary recheck")
         kind = namespace(kind)
@@ -155,7 +157,7 @@ class ArchiveService:
             except BlockingIOError as exc:
                 raise PixivUnavailableError('Archive writer busy') from exc
             with bind_writer(lease, claim_guard):
-                return await self._archive(lease, kind, pixiv_id, recheck=recheck, before_download=before_download,repair=repair)
+                return await self._archive(lease, kind, pixiv_id, recheck=recheck, before_download=before_download,repair=repair,public_recheck=public_recheck)
         finally:
             if fd is not None:
                 os.close(fd)
@@ -173,14 +175,14 @@ class ArchiveService:
             await self._guard(lease)
             self.materializer.quarantine_uncommitted_version(snapshot.work_type, snapshot.pixiv_id, number)
 
-    async def _archive(self, lease, kind, pixiv_id, *, recheck, before_download, repair=False):
+    async def _archive(self, lease, kind, pixiv_id, *, recheck, before_download, repair=False, public_recheck=False):
         work, version, files = await self._load(kind, pixiv_id)
         damaged=[]
         if work:
             # Do not reactivate previously restricted resources based on local files.
             if not recheck and work.status != 'active':
                 return await self._result('status_requires_recheck', work, version)
-            if recheck and not self.primary:
+            if recheck and not self.primary and (not public_recheck or work.status!='active'):
                 raise PrimaryArchiveRequired('Existing work requires primary recheck')
             available = await self._available(work, version, files)
             if repair:
@@ -211,6 +213,11 @@ class ArchiveService:
         if namespace(snapshot.work_type) != kind or snapshot.pixiv_id != pixiv_id:
             raise ValueError('Remote identity mismatch')
 
+        # A positive public detail must pass account, author, admission and
+        # complex-work guards even when it matches the current version exactly.
+        if public_recheck:
+            await before_download(snapshot)
+            await self._guard(lease)
         if repair and work:
             if (snapshot.version_token!=version.version_token or snapshot.work_type.value!=work.type
                     or str(snapshot.author_id)!=work.author_id):

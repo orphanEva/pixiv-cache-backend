@@ -1,6 +1,6 @@
 """Bounded read-only Pixiv synchronization; one durable page per step.
 
-Only the configured primary account is accepted. Author discovery and page
+Primary owns subscriptions and private/authoritative scans. Author discovery and page
 checkpoints are SQL-transactional; queued archive identities are published
 before a cursor advances. Redis/DB failures replay a page, not skip it.
 No V9 runtime call sites are changed.
@@ -14,10 +14,11 @@ from pathlib import Path
 
 from sqlalchemy import and_, select, tuple_
 from app.services.v10_monitor import update as monitor_update
-from app.core.errors import PixivAuthenticationError, PixivAuthenticationUnavailableError, PixivAuthError, PixivRemoteError, PixivUnavailableError
+from app.core.errors import PixivAuthenticationError, PixivAuthenticationUnavailableError, PixivAuthError, PixivRemoteError, PixivUnavailableError, PixivNotFoundError, PixivRestrictedError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
 from app.services.v10_download_admission import check_download
+from app.services.v10_auxiliary import AuxiliaryReadDeferred
 from app.models.v10 import Author, SyncSubscription, Work, WorkVersion
 from app.queues.v10_archive_dispatch import SyncControl, positive_id
 from app.repositories.v10_archive import ArchiveRepository, V10Conflict, namespace, now
@@ -43,7 +44,7 @@ class SyncStep:
 
 class SyncService:
     def __init__(self, sessions, redis, client, queue, *, main_account_id,
-                 archive_root: Path, disk_policy=None, deferred_seconds=60, profiles=None, series_sync=None, secondary_gate=None):
+                 archive_root: Path, disk_policy=None, deferred_seconds=60, profiles=None, series_sync=None, secondary_gate=None, auxiliary=None):
         if getattr(client, 'public_only', False):
             raise ValueError('Sync needs the primary account')
         if not 1 <= deferred_seconds <= 3600:
@@ -56,6 +57,7 @@ class SyncService:
         self.secondary_gate = secondary_gate
         self.deferred_seconds = deferred_seconds
         self.profiles = profiles
+        self.auxiliary = auxiliary
         self.series_sync = series_sync or SeriesSyncService(sessions,redis,client,queue,
             main_account_id=self.account,archive_root=archive_root,disk_policy=self.disk,
             deferred_seconds=deferred_seconds,secondary_gate=secondary_gate)
@@ -274,11 +276,50 @@ class SyncService:
             plan=start_lane(None if force_full else frontiers.get(lane),now())
         own = lane.startswith('own_')
         novel = lane.endswith('_novel')
-        fetch = (self.client.discover_author_novels if novel else self.client.discover_author_illusts) if own else (
-            self.client.discover_bookmark_novels if novel else self.client.discover_bookmark_illusts)
-        page = await (fetch(uid, cursor) if own else fetch(uid, restrict, cursor))
-        nxt = self._next_cursor(page.next_params, cursor, uid=uid, restrict=restrict, lane=lane)
-        await self._identity()
+        # A helper may scan an incremental public author lane only after a
+        # primary full scan. Never mix offset cursors or publish a helper's
+        # view as the authoritative frontier. Primary full scans remain due
+        # every seven days, including after a helper-only completion.
+        reader=plan.get('reader_account')
+        slot=None
+        if own and plan['mode']=='incremental' and self.auxiliary:
+            if reader is not None and reader!=self.account:
+                slot=self.auxiliary.acquire(reader)
+            elif reader is None and cursor is None and plan['pages']==0:
+                slot=self.auxiliary.acquire()
+        if slot:
+            reader=slot.account_id
+        if reader is None:
+            reader=self.account
+        plan['reader_account']=reader
+
+        async def restart_primary():
+            fresh=start_lane(None,now())
+            fresh['reader_account']=self.account
+            state['lanes'][lane]=dict(cursor=None,done=False,plan=fresh)
+            persisted=await self._checkpoint(sid,lease,signature,state,deferred=True)
+            return SyncStep('deferred' if persisted else 'paused',lane,reason='public_scan_primary_restart')
+
+        if reader!=self.account and slot is None:
+            # Busy/cooldown/removed helper: discard its account-relative cursor.
+            return await restart_primary()
+        if slot:
+            try:
+                method='discover_author_novels' if novel else 'discover_author_illusts'
+                page=await self.auxiliary.read(slot,method,uid,cursor)
+                nxt=self._next_cursor(page.next_params,cursor,uid=uid,restrict=restrict,lane=lane)
+                if (not page.valid_for_frontier or not page.items
+                        or any(not i.public_confirmed or str(i.author_id)!=str(uid) for i in page.items)):
+                    return await restart_primary()
+            except (AuxiliaryReadDeferred,PixivNotFoundError,PixivRestrictedError,ValueError):
+                return await restart_primary()
+        else:
+            monitor_update(account_id=self.account)
+            fetch = (self.client.discover_author_novels if novel else self.client.discover_author_illusts) if own else (
+                self.client.discover_bookmark_novels if novel else self.client.discover_bookmark_illusts)
+            page = await (fetch(uid, cursor) if own else fetch(uid, restrict, cursor))
+            nxt = self._next_cursor(page.next_params, cursor, uid=uid, restrict=restrict, lane=lane)
+            await self._identity()
         if await self.control.paused():
             return SyncStep('paused', lane)
         if len(page.items) > 1000 or not page.valid_for_frontier or (nxt is not None and not page.items):
@@ -385,7 +426,7 @@ class SyncService:
                                   completed_at=entry['completed_at'] if finished else None)
         complete=all(state['lanes'].get(k,{}).get('done') for k in lanes)
         frontier=None
-        if finished:
+        if finished and reader==self.account:
             frontiers[lane]=entry
             frontier=dict(v10_work_frontier=1,scope=scope,lanes=frontiers)
         persisted=await self._checkpoint(sid,lease,signature,state,complete=complete,frontier=frontier)

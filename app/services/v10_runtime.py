@@ -325,6 +325,8 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
             raise ValueError('Invalid auxiliary archive identity or root')
         auxiliary_services.append((aid,ArchiveService(sessions,redis,helper,helper_materializer,storage,compression,primary=False)))
     pool=AuxiliaryArchivePool(auxiliary_services)
+    if profiles is not None:profiles.auxiliary=pool
+    sync.auxiliary=pool
     worker=ArchiveWorker(sessions,aq,archive,client=client,main_account_id=main_account_id,mount=mount,disk_policy=disk,auxiliary=pool,secondary_gate=secondary_gate)
     library=LibraryService(sessions,storage,DecodedCache())
     return V10Runtime(sessions=sessions,redis=redis,mount=mount,account_id=main_account_id,deployment_id=deployment_id,

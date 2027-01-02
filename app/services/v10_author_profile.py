@@ -5,14 +5,14 @@ from dataclasses import dataclass
 
 import httpx
 from sqlalchemy import select, or_
-from app.core.errors import PixivAuthenticationError, PixivRemoteError, PixivUnavailableError
+from app.core.errors import PixivAuthenticationError, PixivRemoteError, PixivUnavailableError, PixivNotFoundError, PixivRestrictedError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
 from app.models.v10 import Author
 from app.queues.v10_archive_dispatch import positive_id, SyncControl
 from app.repositories.v10_archive import ArchiveRepository
 
-from app.services.v10_monitor import error_details, logger
+from app.services.v10_monitor import error_details, logger, update
 
 
 @dataclass(frozen=True)
@@ -22,13 +22,14 @@ class ProfileResult:
 
 
 class AuthorProfileService:
-    def __init__(self,sessions,redis,client,avatars,*,main_account_id,disk_policy=None):
+    def __init__(self,sessions,redis,client,avatars,*,main_account_id,disk_policy=None,auxiliary=None):
         if getattr(client,'public_only',False):
             raise ValueError('Primary client required')
         self.sessions,self.redis,self.client,self.avatars = sessions,redis,client,avatars
         self.account=positive_id(main_account_id)
         self.control=SyncControl(redis)
         self.disk=disk_policy or DiskAdmissionPolicy()
+        self.auxiliary=auxiliary
 
     async def _identity(self):
         if positive_id(await self.client.get_authenticated_user_id())!=self.account:
@@ -74,13 +75,27 @@ class AuthorProfileService:
                 if author is None:
                     return ProfileResult('unknown_author')
                 discovery=author.discovery_type
-            await self._identity()
             if await self.control.paused():
                 return ProfileResult('paused')
-            profile=await self.client.get_author_profile(int(aid))
+            reader=self.account
+            profile=None
+            slot=self.auxiliary.acquire() if self.auxiliary else None
+            if slot:
+                try:
+                    profile=await self.auxiliary.read(slot,'get_author_profile',int(aid))
+                    reader=slot.account_id
+                except (PixivNotFoundError,PixivRestrictedError):
+                    # Only primary may interpret an account-relative denial.
+                    pass
+            if await self.control.paused():
+                return ProfileResult('paused')
+            if profile is None:
+                update(account_id=self.account)
+                await self._identity()
+                profile=await self.client.get_author_profile(int(aid))
+                await self._identity()
             if str(profile.pixiv_id)!=aid:
                 raise ValueError('Profile identity mismatch')
-            await self._identity()
             if await self.control.paused():
                 return ProfileResult('paused')
             path=None
@@ -92,7 +107,7 @@ class AuthorProfileService:
                     # Keep prior valid avatar; do not log signed URLs or text.
                     details=error_details(exc)
                     logger.warning('worker=author_avatar account=%s author=%s outcome=error type=%s code=%s at=%s',
-                                   self.account,aid,details['error_type'],details.get('error_code','-'),details['location'])
+                                   reader,aid,details['error_type'],details.get('error_code','-'),details['location'])
             async with self.sessions() as session:
                 author=(await session.scalars(select(Author).where(Author.id==aid).with_for_update())).one_or_none()
                 if author is None:

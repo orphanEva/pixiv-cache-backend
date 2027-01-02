@@ -251,7 +251,17 @@ async def test_auxiliary_public_routing_and_primary_fallback(system):
     assert w.auxiliary.status()['auth_cooldown']==1
     assert await add(42,recheck=True)=='queued'
     assert (await s.r.archive_tick()).outcome=='unchanged'
+    assert s.client.calls==2
+    assert helpers[2][1].client.calls==2
+    # A helper denial is confirmed by primary, never written directly to ledger.
+    helpers[3][1].client.error=PixivNotFoundError('helper cannot see work')
+    assert await add(43,recheck=True)=='queued'
+    assert (await s.r.archive_tick()).outcome=='unchanged'
     assert s.client.calls==3
+    assert await s.aq.enqueue(account_id=10,work_type='illust',pixiv_id=43,author_id=1,
+                              recheck=True,manual_recheck=True)=='queued'
+    assert (await s.r.archive_tick()).outcome=='unchanged'
+    assert s.client.calls==4
     async with s.sessions() as db:
         assert not (await db.scalars(select(ResourceStatus))).all()
 

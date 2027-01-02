@@ -469,3 +469,31 @@ Active state resets on restart, queue state does not. Log errors include class,
 numeric driver error (if present), and stack file/line/function only, not
 arbitrary exception strings or SQL values. Repeated identical worker errors
 are coalesced for 30 seconds. No schema, credentials or deployment flags change.
+
+## Shared public-read account pool
+
+The same bounded, round-robin slots now serve archive consumers, author
+profile reads and public incremental author-work pages. A slot is exclusive
+across these operations; its configured identity is checked before and after
+a public author read. Helper authentication failure cools down that account
+without pausing the primary. All existing global and per-account request
+intervals remain unchanged. No new settings or database schema are needed.
+
+Personal bookmarks, following, relationship discovery, series/watchlist
+queries, manual rechecks and unknown/negative resource states stay with the
+primary. A new work requires explicit public evidence; an automatic recheck
+of an active plain novel/illust/manga can be attempted by a helper only when
+no unresolved resource observation exists. The helper must pass the explicit
+public detail check, author/identity and admission guards; any denial or
+complex work falls back to primary for confirmation. Helpers do not record
+negative access conclusions.
+
+Author list initial scans and periodic full scans remain primary-owned. An
+incremental author-work scan can use a helper only once a primary full
+frontier exists. A reader identity is pinned in the durable lane plan; no
+helper offset is passed to a different account. Empty, ambiguous visibility,
+access-denied or unavailable pinned-account results restart at the primary
+head, leaving the authoritative frontier intact. Successful helper scans
+do not advance the authoritative full-scan timestamp or replace its anchor;
+the seven-day primary full-scan policy still applies. No private collection
+or relationship discovery work is routed through helper slots.

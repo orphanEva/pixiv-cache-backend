@@ -536,3 +536,65 @@ async def test_secondary_compression_gate_defers_only_image_lane(sys):
     assert await cq.finish(await cq.claim())
     assert (await sys.service.step(aid)).lane=='own_illust'
     assert (await read(sys,aid)).scan_state_json is None
+
+
+async def test_helper_incremental_author_cursor_and_authoritative_full_scan(sys):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from app.repositories.v10_archive import now
+    from app.services.v10_auxiliary import AuxiliaryArchivePool
+    from app.services.v10_sync_frontier import scope_for
+
+    await sys.control.set_paused(False)
+    sid=await author(sys,20,'related_follow')
+    await only_novels(sys,sid)
+    anchor=[str(i) for i in range(100,120)]
+    async with sys.sessions() as s:
+        row=await s.get(SyncSubscription,sid)
+        row.frontier_json=dict(v10_work_frontier=1,scope=scope_for(row,'10','related_follow'),
+            lanes={'own_novel':dict(head=anchor,last_full_at=now().isoformat())})
+        await s.commit()
+    original=(await read(sys,sid)).frontier_json
+    helpers=[]
+    for aid in (11,12):
+        client=Client()
+        client.account=aid
+        client.public_only=True
+        async def fetch(uid,cursor,client=client):
+            client.calls.append((uid,cursor))
+            ids=[999]+list(range(100,110)) if cursor is None else list(range(110,120))
+            return DiscoveryPage(items=[item(i,uid).model_copy(update={'public_confirmed':True}) for i in ids],
+                                 next_params={'offset':11} if cursor is None else None)
+        client.discover_author_novels=fetch
+        helpers.append((aid,SimpleNamespace(primary=False,client=client)))
+    pool=AuxiliaryArchivePool(helpers)
+    sys.service.auxiliary=pool
+    assert (await sys.service.step(sid)).outcome=='page'
+    state=(await read(sys,sid)).scan_state_json
+    assert state['lanes']['own_novel']['plan']['reader_account']=='11'
+    assert (await sys.service.step(sid)).outcome=='page'
+    assert (await read(sys,sid)).scan_state_json is None
+    assert (await read(sys,sid)).frontier_json==original
+    assert len(helpers[0][1].client.calls)==2 and not helpers[1][1].client.calls
+    assert not sys.client.calls
+    assert set(await drain(sys))=={999,*range(100,120)}
+    # Subsequent paired pages cannot jump to a free helper when the pinned one is busy.
+    assert (await sys.service.step(sid)).outcome=='page'
+    pinned=(await read(sys,sid)).scan_state_json['lanes']['own_novel']['plan']['reader_account']
+    busy=pool.acquire(pinned)
+    try:
+        result=await sys.service.step(sid)
+        assert result.reason=='public_scan_primary_restart'
+        state=(await read(sys,sid)).scan_state_json['lanes']['own_novel']
+        assert state['cursor'] is None and state['plan']['reader_account']=='10'
+    finally:
+        pool.release(busy)
+    assert (await sys.service.step(sid)).outcome=='page'
+    assert sys.client.calls[-1]==('own_novel',20,None)
+    # The new full scan is still performed by primary after seven days.
+    async with sys.sessions() as s:
+        row=await s.get(SyncSubscription,sid)
+        row.frontier_json=dict(original,lanes={'own_novel':dict(head=anchor,last_full_at=(now()-timedelta(days=8)).isoformat())})
+        await s.commit()
+    assert (await sys.service.step(sid)).outcome=='page'
+    assert sys.client.calls[-1]==('own_novel',20,None)

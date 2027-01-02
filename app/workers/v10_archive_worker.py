@@ -121,12 +121,15 @@ class ArchiveWorker:
                 await self._admit(snapshot.work_type.value,live_source)
             await guard()
             if await self.control.paused():return await defer('paused')
-            # Only a fresh, explicitly public work observed by primary can use
-            # helpers. Existing work, unknown visibility and all rechecks use primary.
+            # New public work and positive automatic checks of active works
+            # may use a helper. Manual/negative/repair checks remain primary.
             slot=None
             used_primary=True
-            if (self.auxiliary and work is None and not recheck and claim.public_confirmed
-                    and claim.work_type in ('illust','manga','novel')
+            public_recheck=bool(work and work.status=='active' and recheck
+                and not claim.manual_recheck and not claim.repair)
+            fresh_public=work is None and not recheck and claim.public_confirmed
+            if (self.auxiliary and (fresh_public or public_recheck)
+                    and (work.type if work else claim.work_type) in ('illust','manga','novel')
                     and not await self.ledger.unresolved(claim)):
                 slot=self.auxiliary.acquire()
             if slot:
@@ -136,7 +139,7 @@ class ArchiveWorker:
                 try:
                     if positive_id(await active_client.get_authenticated_user_id())!=active_account:
                         raise PixivAuthenticationError('Auxiliary account mismatch')
-                    result=await slot.archive.archive(claim.kind,claim.pixiv_id,recheck=False,before_download=before_download,claim_guard=guard)
+                    result=await slot.archive.archive(claim.kind,claim.pixiv_id,recheck=public_recheck,before_download=before_download,claim_guard=guard,public_recheck=public_recheck)
                     used_primary=False
                 except (PixivAuthError,PixivAuthenticationUnavailableError):
                     auth_failed=True
