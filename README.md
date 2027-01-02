@@ -27,7 +27,7 @@ MySQL 存元数据；Redis 存任务及调度状态。同步读取 Pixiv，不�
    空的非 0 号 Redis 库与归档挂载点。迁移已完成的数据库**不要重复执行 DDL**。
    新安装 SQL 是 [sql/schema_v10.sql](sql/schema_v10.sql)。应用不会自动建表或迁移。
 2. 复制 `.env.v10.example` 为 `.env.v10`，权限设为 0600，填自己的配置。
-   默认关闭同步、压缩、原图回收。其他性能参数不填就会使用默认值。
+   默认关闭同步、压缩、原图回收及间接关注图片。其他性能参数不填就会使用默认值。
 3. 可选离线配置校验（需安装项目 Python 依赖，不连接数据库、Redis 或 Pixiv）：
 
    ```sh
@@ -57,10 +57,12 @@ MySQL 存元数据；Redis 存任务及调度状态。同步读取 Pixiv，不�
 - `GET /api/library/novels/{pixiv_id}/body`：小说正文
 - `GET/HEAD /media/{kind}/{pixiv_id}/versions/{version_no}/{file_id}`：登记的媒体及单字节范围
 - `GET /api/sync/status`、`POST /api/sync/pause`、`POST /api/sync/resume`
+- `GET /api/sync/authors/{author_id}`、`PATCH /api/sync/authors/{author_id}/{restrict}`：本地作者订阅开关
 - `GET /api/compression/status`、压缩暂停、恢复、审计及失败重试
 - `GET /api/resources`、失效资源再入队及当前版本修复
 
-完整参数、限制和发布条件见 [V10_DEPLOYMENT.md](docs/V10_DEPLOYMENT.md)。
+完整接口及前端对接说明见 [V10_API.md](docs/V10_API.md)，
+部署限制和发布条件见 [V10_DEPLOYMENT.md](docs/V10_DEPLOYMENT.md)。
 每阶段进度和测试见 [V10_REFACTOR.md](docs/V10_REFACTOR.md)。
 
 ## 历史兼容边界

@@ -20,6 +20,7 @@ from app.queues.v10_archive_dispatch import ArchiveDispatchQueue, SyncControl, p
 from app.repositories.v10_archive import ArchiveRepository
 from app.services.v10_archive import ArchiveService
 from app.services.v10_author_profile import AuthorProfileService
+from app.services.v10_author_preferences import AuthorPreferences
 from app.services.v10_compression import CompressionService
 from app.services.v10_library import LibraryService, DecodedCache
 from app.services.v10_sync import SyncService
@@ -61,6 +62,7 @@ class V10Runtime:
         self.deployment_id=deployment_id
         self.sync,self.archive_worker,self.compression,self.profiles,self.library=sync,archive_worker,compression,profiles,library
         self.control=SyncControl(redis)
+        self.author_preferences=AuthorPreferences(sessions,redis,self.account_id)
         self.rechecks=RecheckService(sessions,redis,archive_worker.queue,self.account_id)
         self.next_recheck_tick=0
         self.secondary_gate=secondary_gate

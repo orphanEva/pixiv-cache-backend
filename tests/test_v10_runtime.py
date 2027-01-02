@@ -463,3 +463,69 @@ async def test_secondary_worker_requires_verified_and_resumed_compression(system
     assert await enqueue(s)=='queued'
     assert (await s.r.archive_tick()).outcome=='already_archived'
     assert s.client.calls==1
+
+
+async def test_author_preferences_api_is_local_and_serialized(system):
+    from app.core.redis_lock import RenewingRedisLock
+    from app.models.v10 import Author
+    s=system
+    app=create_app(s.r,api_key='a'*32,start_workers=False)
+    async with s.sessions() as db:
+        sub=await SubscriptionRepository(db).observe_author(20,reason='related_bookmark')
+        sid=sub.id
+        sub.scan_state_json={'cursor':'old'}
+        sub.frontier_json={'history':'old'}
+        await db.commit()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as c:
+        path='/api/sync/authors/20'
+        assert (await c.get(path)).status_code==401
+        c.headers['X-API-Key']='a'*32
+        result=(await c.get(path)).json()
+        assert result['subscriptions']==[dict(restrict_mode='public',enabled=False,
+            include_novel=True,include_illust=False,editable=True,related_discovery_state='not_requested')]
+        for invalid in ({},{'enabled':None},{'enabled':'true'},{'related_discovery_state':'pending'}):
+            assert (await c.patch(path+'/public',json=invalid)).status_code==422
+        lease=RenewingRedisLock(s.redis,f'pixiv:v10:subscription:{sid}',ttl_seconds=30,wait_seconds=0)
+        assert await lease.acquire()
+        try:
+            assert (await c.patch(path+'/public',json={'enabled':True})).status_code==409
+        finally:
+            await lease.release()
+        result=await c.patch(path+'/public',json={'enabled':True,'include_illust':True})
+        assert result.status_code==200 and result.json()['enabled'] and result.json()['include_illust']
+        assert (await c.get('/api/sync/authors/999')).status_code==404
+        assert (await c.patch('/api/sync/authors/999/public',json={'enabled':True})).status_code==404
+        assert (await c.get('/api/sync/authors/not-a-number')).status_code==422
+        assert (await c.patch(path+'/private',json={'enabled':True})).status_code==409
+        async with s.sessions() as db:
+            row=await db.get(SyncSubscription,sid)
+            assert row.scan_state_json is None and row.frontier_json is None
+            assert row.next_run_at is not None and row.related_discovery_state=='not_requested'
+            assert (await db.get(Author,'20')).discovery_type=='related_bookmark'
+            row.scan_state_json={'cursor':'keep'}
+            await db.commit()
+        assert (await c.patch(path+'/public',json={'enabled':True})).status_code==200
+        async with s.sessions() as db:
+            assert (await db.get(SyncSubscription,sid)).scan_state_json=={'cursor':'keep'}
+        assert (await c.patch(path+'/public',json={'enabled':False})).status_code==200
+        async with s.sessions() as db:
+            row=await db.get(SyncSubscription,sid)
+            assert not row.enabled and row.next_run_at is None
+            row.account_id='999'
+            await db.commit()
+        assert not (await c.get(path)).json()['subscriptions'][0]['editable']
+        assert (await c.patch(path+'/public',json={'enabled':True})).status_code==409
+        # Existing archived authors without a subscription get a local public
+        # subscription only; no remote author discovery or fabricated follow.
+        async with s.sessions() as db:
+            from app.repositories.v10_archive import ArchiveRepository
+            await ArchiveRepository(db).author(21,name='legacy')
+            await db.commit()
+        assert (await c.get('/api/sync/authors/21')).json()['subscriptions']==[]
+        assert (await c.patch('/api/sync/authors/21/public',json={'enabled':True})).json()['include_illust'] is False
+        async with s.sessions() as db:
+            a=await db.get(Author,'21')
+            row=await SubscriptionRepository(db).author_subscription(21)
+            assert a.discovery_type=='legacy_unknown' and row.related_discovery_state=='not_requested'
+        assert await s.r.control.paused()
+        assert s.client.calls==0 and (await s.aq.status())['queued']==0

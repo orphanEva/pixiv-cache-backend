@@ -185,3 +185,16 @@ failures defer secondary images without discarding cursor state. Existing
 subscription preferences, novels, direct author images, existing archive
 handoff and original reconstruction rules remain unchanged. Add sanitized
 configuration and status fields. No schema or production changes.
+
+
+### Checkpoint 18: final backend API inventory and author policies
+
+Checkpoint 17 GitHub Actions run 53247775498 passed all three jobs.
+Add read/patch of existing local author subscriptions and explicit creation
+of a public subscription for known archived authors without one. Serialize
+policy edits against in-flight source pages, preserve relationship discovery
+evidence, restart changed scopes at the head, never drop existing jobs or
+alter global pause. Add strict patch validation and test the exact HTTP route
+allowlist and API-key OpenAPI security. Categorize Swagger operations and
+document the complete frontend handoff. MCP source, DDL, and production remain
+unchanged. Frontend adaptation and cutover acceptance are still required.

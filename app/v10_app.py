@@ -21,7 +21,7 @@ def create_app(runtime,*,api_key,start_workers=True,verify_dependencies=None,clo
             finally:
                 if close_dependencies:await close_dependencies()
 
-    app=FastAPI(title='Pixiv Cache V10',lifespan=lifespan)
+    app=FastAPI(title='Pixiv Cache V10',version='10.0.0',lifespan=lifespan)
     @app.middleware('http')
     async def archive_guard(request,call_next):
         if request.url.path.startswith(('/api/library/','/media/')):
@@ -31,10 +31,10 @@ def create_app(runtime,*,api_key,start_workers=True,verify_dependencies=None,clo
 
     app.include_router(make_library_router(runtime.library,api_key))
 
-    @app.get('/health/live')
+    @app.get('/health/live',tags=['health'])
     async def live():return {'status':'ok'}
 
-    @app.get('/health/ready')
+    @app.get('/health/ready',tags=['health'])
     async def ready():
         if not runtime.initialized:raise HTTPException(503,'V10 not initialized')
         try:

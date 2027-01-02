@@ -62,3 +62,48 @@ async def test_control_and_library_auth_boundary():
         assert (await client.get('/api/auth/check',headers={'X-API-Key':'a'*32})).json()=={'authenticated':True}
         assert (await client.get('/api/library/works?kind=novel')).status_code==401
         assert (await client.get('/api/sync/status')).status_code==401
+
+
+def test_documented_v10_http_contract_and_openapi_security():
+    # An explicit allowlist prevents obsolete APIs being mounted accidentally.
+    app=FastAPI()
+    app.include_router(make_control_router(None,'a'*32))
+    app.include_router(make_library_router(None,'a'*32))
+    spec=app.openapi()
+    expected={
+        '/api/auth/check':{'get'},
+        '/api/sync/status':{'get'},
+        '/api/sync/pause':{'post'},
+        '/api/sync/resume':{'post'},
+        '/api/sync/authors/{author_id}':{'get'},
+        '/api/sync/authors/{author_id}/{restrict}':{'patch'},
+        '/api/resources':{'get'},
+        '/api/resources/requeue':{'post'},
+        '/api/resources/repair/{kind}/{pixiv_id}':{'post'},
+        '/api/compression/status':{'get'},
+        '/api/compression/pause':{'post'},
+        '/api/compression/resume':{'post'},
+        '/api/compression/audit':{'get'},
+        '/api/compression/failures':{'get'},
+        '/api/compression/failures/{file_id}/retry':{'post'},
+        '/api/library/works':{'get'},
+        '/api/library/series':{'get'},
+        '/api/library/series/{kind}/{pixiv_id}':{'get'},
+        '/api/library/authors':{'get'},
+        '/api/library/authors/{author_id}':{'get'},
+        '/api/library/tags':{'get'},
+        '/api/library/stats':{'get'},
+        '/api/library/stats/storage':{'get'},
+        '/api/library/authors/{author_id}/avatar':{'get'},
+        '/api/library/works/{kind}/{pixiv_id}':{'get'},
+        '/api/library/works/{kind}/{pixiv_id}/history':{'get'},
+        '/api/library/novels/{pixiv_id}/body':{'get'},
+        '/media/{kind}/{pixiv_id}/versions/{version_no}/{file_id}':{'get','head'},
+    }
+    assert {p:set(ops) for p,ops in spec['paths'].items()}==expected
+    scheme=spec['components']['securitySchemes']['LocalAPIKey']
+    assert scheme=={'type':'apiKey','in':'header','name':'X-API-Key'}
+    for ops in spec['paths'].values():
+        for operation in ops.values():
+            assert operation['security']==[{'LocalAPIKey':[]}]
+            assert len(operation['tags'])==1

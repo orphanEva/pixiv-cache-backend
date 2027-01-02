@@ -441,3 +441,14 @@ every asset compresses. First pages, small groups and unsupported formats
 still stay raw. The guard is a point-in-time check, not a reservation for
 the bytes of an entire future work, and does not cancel in-flight work.
 No production compression or original deletion is performed by this change.
+
+
+## Local author preferences and frontend contract (checkpoint 18)
+
+See [V10_API.md](V10_API.md) for the current categorized HTTP route inventory,
+IDs, cursor usage and author policy controls. The authenticated local author
+preferences API can configure known authors even while automatic sync is off.
+It uses the existing subscription lease and SQL row lock, does not fabricate
+follow evidence, never calls Pixiv and does not purge already dispatched jobs.
+Editing preferences is a deliberate database mutation; do not exercise PATCH
+against production during a read-only rehearsal. No schema changes.
