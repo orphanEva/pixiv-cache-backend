@@ -84,7 +84,8 @@ def build_app(settings: V10Settings, *, engine_factory=create_async_engine,
     async def verify():
         await verify_queue(client_redis)
         if settings.reclaim_originals:
-            await asyncio.to_thread(verify_codec,JxlCodec(threads=settings.codec_threads))
+            await asyncio.to_thread(verify_codec,runtime.compression.storage.codec)
+            runtime.secondary_gate.mark_verified()
     async def close():
         async with AsyncExitStack() as stack:
             stack.push_async_callback(engine.dispose)

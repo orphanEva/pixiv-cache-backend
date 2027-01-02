@@ -16,7 +16,7 @@ Copy `.env.v10.example` to `.env.v10` with mode 0600. Fill in the new MySQL
 database URL (e.g. `pixiv_archive_v2`), unused nonzero Redis DB URL, primary Pixiv
 ID and token, same-account cookie if using Web features, unique deployment ID
 and existing/new API key. URL-encode credentials. No live credentials should
-be committed. Keep both enable flags false. The primary account alone discovers subscriptions and decides negative/recheck
+be committed. Keep all four rollout flags false. The primary account alone discovers subscriptions and decides negative/recheck
 status. Optional `V10_AUXILIARY_ACCOUNTS` JSON array accepts up to eight distinct
 account IDs and refresh tokens, e.g.
 ```dotenv
@@ -410,3 +410,34 @@ requires the bound writer. This is not a cross-system atomic transaction:
 an interruption after filesystem publication but before SQL registration
 may leave an unregistered candidate for reconciliation. No automatic
 deletion of uncertain candidates or existing archives is introduced.
+
+## Secondary-follow image rollout (checkpoint 17)
+
+`V10_ENABLE_SECONDARY_IMAGES=false` is the default. Explicitly enabling it
+requires both `V10_ENABLE_COMPRESSION=true` and `V10_RECLAIM_ORIGINALS=true`.
+The process must first pass the actual configured codec's startup
+compression, interruption, reclaim, and reconstruction acceptance check.
+The new gate is initially unverified in memory and is not persisted in Redis.
+Both worker groups still start paused on a fresh deployment. Resume compression
+first, then sync, only after isolated acceptance and explicit cutover approval.
+
+The gate applies to new related-follow image/manga/ugoira downloads (including
+series members) at dispatch and worker admission, and again before the actual
+download. It defers rather than drops work when compression is paused, its
+bounded queue is full (including running and delayed jobs), or any compression
+job is held for operator inspection. Retry held jobs through the existing
+compression control; admission resumes when the hold clears and capacity
+allows it. The three existing free-space limits still apply: 2048 GiB for
+secondary images, 1024 GiB for all images, 500 GiB for all archiving.
+Existing completed archives can still be handed off locally, novels are not
+blocked by this additional compression gate, and author subscription flags
+are not overridden. Migrated authors with image sync disabled stay disabled.
+Direct-follow discovery and no recursive exploration are unchanged.
+
+`GET /api/sync/status` reports `secondary_images_enabled`,
+`secondary_images_ready` and `secondary_images_reason`. Readiness refers to
+this download admission check, not a promise that sync is running or that
+every asset compresses. First pages, small groups and unsupported formats
+still stay raw. The guard is a point-in-time check, not a reservation for
+the bytes of an entire future work, and does not cancel in-flight work.
+No production compression or original deletion is performed by this change.

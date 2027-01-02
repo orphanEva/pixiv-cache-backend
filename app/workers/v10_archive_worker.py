@@ -8,6 +8,7 @@ from app.core.errors import (ArchiveStorageError,PixivAuthError,PixivAuthenticat
     PixivAuthenticationUnavailableError,PixivNotFoundError,PixivRestrictedError,
     PixivUnavailableError,PrimaryArchiveRequired,is_retryable_archive_error)
 from app.models.v10 import Author
+from app.services.v10_download_admission import check_download
 from app.queues.v10_archive_dispatch import SyncControl,positive_id
 from app.repositories.v10_archive import ArchiveRepository,V10Conflict
 from app.repositories.v10_resource_status import ResourceLedger
@@ -27,7 +28,7 @@ class WorkerResult:
 
 class ArchiveWorker:
     def __init__(self,sessions,queue,archive,*,client,main_account_id,mount,disk_policy,ledger=None,
-                 max_attempts=4,delay_ms=60_000,auxiliary=None):
+                 max_attempts=4,delay_ms=60_000,auxiliary=None,secondary_gate=None):
         if not 1<=max_attempts<=10 or not 1<=delay_ms<=3_600_000:
             raise ValueError('Invalid worker retry settings')
         if getattr(client,'public_only',False) or not archive.primary or archive.client is not client:
@@ -35,6 +36,7 @@ class ArchiveWorker:
         self.sessions,self.queue,self.archive=sessions,queue,archive
         self.client,self.account=client,positive_id(main_account_id)
         self.mount,self.disk=mount,disk_policy
+        self.secondary_gate=secondary_gate
         if archive.storage.root!=mount.root:
             raise ValueError('Archive worker root differs from guarded mount')
         self.control=SyncControl(queue.redis)
@@ -55,7 +57,7 @@ class ArchiveWorker:
         try:self.mount.check()
         except ArchiveStorageError as exc:raise Deferred('mount_unavailable') from exc
         if discovery is None:raise V10Conflict('Missing author evidence')
-        decision=self.disk.check(self.mount.root,work_type=kind,discovery_type=discovery)
+        decision=await check_download(self.disk,self.mount.root,self.secondary_gate,work_type=kind,discovery_type=discovery)
         if not decision.allowed:raise Deferred(decision.reason)
 
     async def run_one(self):

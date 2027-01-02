@@ -170,3 +170,18 @@ Checkpoint 16 local: 382 passed / 2 skipped in the non-stdio test suite,
 8 standalone MCP server tests passed using the native virtual environment.
 390 distinct tests passed; the optional disposable services and real JXL
 tests were skipped locally. Latest CI pending at commit time.
+
+### Checkpoint 17: gated secondary-follow image rollout
+
+Checkpoint 16 GitHub Actions run 53246647126 completed successfully for unit,
+disposable MySQL/Redis integration and container jobs.
+
+Introduce an opt-in secondary-image flag (default off) requiring compression
+and verified original reclaim. The production startup probe marks the live
+gate verified; fresh Redis remains paused. Check the disk policy and an
+atomic compression queue snapshot on discovery, series member dispatch and
+archive worker download admission. Pause, full capacity or held compression
+failures defer secondary images without discarding cursor state. Existing
+subscription preferences, novels, direct author images, existing archive
+handoff and original reconstruction rules remain unchanged. Add sanitized
+configuration and status fields. No schema or production changes.

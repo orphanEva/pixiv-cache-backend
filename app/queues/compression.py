@@ -144,6 +144,15 @@ class CompressionQueue:
         # Does not interrupt current file or clear any pending work.
         await self.redis.set(self.keys[7], '1' if paused else '0')
 
+    async def admission_snapshot(self):
+        # One atomic snapshot. Active includes queued, running, delayed and
+        # held IDs. Also distinguish held failures for operator intervention.
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.get(self.keys[7]).hlen(self.keys[2]).hlen(self.keys[10])
+            p, active, failed = await pipe.execute()
+        paused = p not in ('0',b'0') if self.default_paused else p in ('1',b'1')
+        return paused, active, failed
+
     async def status(self):
         a,b,c,p = await self.redis.zcard(self.keys[0]), await self.redis.zcard(self.keys[1]), await self.redis.zcard(self.keys[3]), await self.redis.get(self.keys[7])
         return {'normal':a,'backfill':b,'running':c,'delayed':await self.redis.zcard(self.keys[8]),

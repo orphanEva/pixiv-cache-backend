@@ -35,6 +35,7 @@ def config(**kwargs):
     ('compression_workers',12),
     ('deployment_id','short'),
     ('reclaim_originals',True),
+    ('enable_secondary_images',True),
 ])
 def test_invalid_config(key,value):
     overrides={key:value}
@@ -49,7 +50,7 @@ def test_migrate_config_no_old_env(monkeypatch,tmp_path):
     assert cfg.adapter_settings().pixiv_primary_user_id=='10'
     assert cfg.adapter_settings().pixiv_rate_limit_prefix=='pixiv:v10:rate'
     assert cfg.request_interval_seconds==2
-    assert not cfg.enable_sync and not cfg.enable_compression
+    assert not cfg.enable_sync and not cfg.enable_compression and not cfg.enable_secondary_images
     assert 'test-token' not in repr(cfg)
 
 @pytest.fixture
@@ -131,7 +132,8 @@ async def test_redis_guards(aof,status,policy,ok):
     else:
         with pytest.raises(RuntimeError):await verify_redis(Redis())
 
-async def test_reclaim_real_codec_probe_blocks_start(volume,monkeypatch):
+@pytest.mark.parametrize('secondary',[False,True])
+async def test_reclaim_real_codec_probe_blocks_start(volume,monkeypatch,secondary):
     for key in ('ALL_PROXY','HTTP_PROXY','HTTPS_PROXY','all_proxy','http_proxy','https_proxy'):
         monkeypatch.delenv(key,raising=False)
     monkeypatch.setattr('app.v10_boot.shutil.which',lambda name:'/fake/'+name)
@@ -140,9 +142,16 @@ async def test_reclaim_real_codec_probe_blocks_start(volume,monkeypatch):
     engine=create_async_engine('sqlite+aiosqlite:///:memory:')
     queue=fakeredis.aioredis.FakeRedis(decode_responses=True)
     async def check(r):pass
-    app=build_app(config(storage_root=volume,mount_point=volume,enable_compression=True,reclaim_originals=True),
+    app=build_app(config(storage_root=volume,mount_point=volume,enable_compression=True,reclaim_originals=True,enable_secondary_images=secondary),
         engine_factory=lambda *a,**k:engine,redis_factory=lambda *a,**k:queue,verify_queue=check)
     with pytest.raises(RuntimeError,match='codec probe failed'):
         async with app.router.lifespan_context(app):pass
     assert not await queue.get(BINDING_KEY)
     await queue.aclose()
+
+def test_secondary_images_requires_reclaim():
+    with pytest.raises(ValidationError):
+        config(enable_secondary_images=True,enable_compression=True)
+    cfg=config(enable_secondary_images=True,enable_compression=True,reclaim_originals=True)
+    assert cfg.disk_policy().secondary_images_ready
+    assert not config().disk_policy().secondary_images_ready

@@ -21,6 +21,7 @@ def summarize(settings):
         'sync_enabled': settings.enable_sync,
         'compression_enabled': settings.enable_compression,
         'reclaim_enabled': settings.reclaim_originals,
+        'secondary_images_enabled': settings.enable_secondary_images,
         'storage_root': str(settings.storage_root),
         'mount_point': str(settings.mount_point),
     }

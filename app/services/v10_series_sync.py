@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from app.core.errors import PixivAuthenticationError, PixivUnavailableError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
+from app.services.v10_download_admission import check_download
 from app.models.v10 import Author, Series, SeriesMember, SyncSubscription
 from app.queues.v10_archive_dispatch import SyncControl, positive_id
 from app.repositories.v10_archive import ArchiveRepository, V10Conflict, now
@@ -28,7 +29,7 @@ class SeriesStep:
 
 
 class SeriesSyncService:
-    def __init__(self,sessions,redis,client,queue,*,main_account_id,archive_root,disk_policy=None,batch_size=128,max_members=2000,deferred_seconds=60):
+    def __init__(self,sessions,redis,client,queue,*,main_account_id,archive_root,disk_policy=None,batch_size=128,max_members=2000,deferred_seconds=60,secondary_gate=None):
         if getattr(client,'public_only',False) or not 1<=batch_size<=500 or not 1<=max_members<=10000 or not 1<=deferred_seconds<=3600:
             raise ValueError('Invalid series sync settings')
         self.sessions,self.redis,self.client,self.queue=sessions,redis,client,queue
@@ -36,6 +37,7 @@ class SeriesSyncService:
         self.control=SyncControl(redis)
         self.root=archive_root
         self.disk=disk_policy or DiskAdmissionPolicy()
+        self.secondary_gate=secondary_gate
         self.batch_size,self.max_members,self.deferred_seconds=batch_size,max_members,deferred_seconds
 
     async def _identity(self,web=False):
@@ -144,7 +146,7 @@ class SeriesSyncService:
             if await self.control.paused():
                 deferred='paused';break
             if members[wid].work_id is None:
-                decision=self.disk.check(self.root,work_type=kind,discovery_type=source)
+                decision=await check_download(self.disk,self.root,self.secondary_gate,work_type=kind,discovery_type=source)
                 if not decision.allowed:
                     deferred=decision.reason;break
             await self._guard(lease)

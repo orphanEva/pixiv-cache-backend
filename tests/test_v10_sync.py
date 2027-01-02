@@ -513,3 +513,26 @@ async def test_incremental_skips_only_active_registered_anchor_jobs(sys):
         await s.commit()
     await finish_scan(sys,sid)
     assert 100 in await drain(sys)
+
+async def test_secondary_compression_gate_defers_only_image_lane(sys):
+    from app.queues.compression import CompressionQueue
+    from app.services.v10_download_admission import SecondaryImageGate
+    cq=CompressionQueue(sys.redis,max_pending=1,default_paused=True)
+    gate=SecondaryImageGate(cq,enabled=True)
+    gate.mark_verified()
+    sys.service.secondary_gate=gate
+    aid=await author(sys,30,'related_follow')
+    await sys.control.set_paused(False)
+    sys.client.own=[item(200,30)]
+    assert (await sys.service.step(aid)).lane=='own_novel'
+    assert (await sys.service.step(aid)).reason=='secondary_compression_paused'
+    await cq.pause(False)
+    assert await cq.enqueue(1)=='queued'
+    assert (await sys.service.step(aid)).reason=='secondary_compression_full'
+    claim=await cq.claim()
+    assert await cq.defer(claim,delay_ms=1,failure=True,hold_reason='test')
+    assert (await sys.service.step(aid)).reason=='secondary_compression_failed'
+    assert await cq.retry_failed(1)
+    assert await cq.finish(await cq.claim())
+    assert (await sys.service.step(aid)).lane=='own_illust'
+    assert (await read(sys,aid)).scan_state_json is None

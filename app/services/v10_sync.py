@@ -16,6 +16,7 @@ from sqlalchemy import and_, select, tuple_
 from app.core.errors import PixivAuthenticationError, PixivAuthenticationUnavailableError, PixivAuthError, PixivRemoteError, PixivUnavailableError
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
+from app.services.v10_download_admission import check_download
 from app.models.v10 import Author, SyncSubscription, Work, WorkVersion
 from app.queues.v10_archive_dispatch import SyncControl, positive_id
 from app.repositories.v10_archive import ArchiveRepository, V10Conflict, namespace, now
@@ -41,7 +42,7 @@ class SyncStep:
 
 class SyncService:
     def __init__(self, sessions, redis, client, queue, *, main_account_id,
-                 archive_root: Path, disk_policy=None, deferred_seconds=60, profiles=None, series_sync=None):
+                 archive_root: Path, disk_policy=None, deferred_seconds=60, profiles=None, series_sync=None, secondary_gate=None):
         if getattr(client, 'public_only', False):
             raise ValueError('Sync needs the primary account')
         if not 1 <= deferred_seconds <= 3600:
@@ -51,11 +52,12 @@ class SyncService:
         self.control = SyncControl(redis)
         self.archive_root = archive_root
         self.disk = disk_policy or DiskAdmissionPolicy()
+        self.secondary_gate = secondary_gate
         self.deferred_seconds = deferred_seconds
         self.profiles = profiles
         self.series_sync = series_sync or SeriesSyncService(sessions,redis,client,queue,
             main_account_id=self.account,archive_root=archive_root,disk_policy=self.disk,
-            deferred_seconds=deferred_seconds)
+            deferred_seconds=deferred_seconds,secondary_gate=secondary_gate)
 
     async def due(self, limit=100):
         if not 1 <= limit <= 1000:
@@ -358,7 +360,8 @@ class SyncService:
                 accepted_keys.add(identity)
                 continue
             if (namespace(item.work_type), str(item.pixiv_id)) not in existing:
-                decision = self.disk.check(self.archive_root, work_type=item.work_type.value, discovery_type=sources[aid])
+                decision = await check_download(self.disk,self.archive_root,self.secondary_gate,
+                    work_type=item.work_type.value, discovery_type=sources[aid])
                 if not decision.allowed:
                     deferred = deferred or decision.reason
                     continue

@@ -23,6 +23,7 @@ from app.services.v10_author_profile import AuthorProfileService
 from app.services.v10_compression import CompressionService
 from app.services.v10_library import LibraryService, DecodedCache
 from app.services.v10_sync import SyncService
+from app.services.v10_download_admission import SecondaryImageGate, check_download
 from app.storage.transparent_storage import TransparentStorage
 from app.storage.v10_avatar import AvatarStorage
 from app.workers.v10_archive_worker import ArchiveWorker
@@ -50,7 +51,7 @@ redis.call('SET',KEYS[2],ARGV[2]); return 1
 class V10Runtime:
     def __init__(self,*,sessions,redis,mount,account_id,deployment_id,sync,archive_worker,
                  compression,profiles,library,allow_compression=False,archive_workers=1,compression_workers=2,
-                 poll_seconds=1,backfill_interval=86400,allow_sync=True,database_identity=None,require_empty_redis=False):
+                 poll_seconds=1,backfill_interval=86400,allow_sync=True,database_identity=None,require_empty_redis=False,secondary_gate=None):
         if (not isinstance(deployment_id,str) or not deployment_id.strip() or len(deployment_id)>128
                 or not 1<=archive_workers<=8 or not 1<=compression_workers<=12
                 or not 0.01<=poll_seconds<=60 or not 60<=backfill_interval<=604800):
@@ -62,6 +63,7 @@ class V10Runtime:
         self.control=SyncControl(redis)
         self.rechecks=RecheckService(sessions,redis,archive_worker.queue,self.account_id)
         self.next_recheck_tick=0
+        self.secondary_gate=secondary_gate
         self.allow_compression=allow_compression
         self.allow_sync=allow_sync
         self.database_identity=database_identity
@@ -241,7 +243,12 @@ class V10Runtime:
     async def status(self):
         try:self.mount.check();mounted=True
         except ArchiveStorageError:mounted=False
-        return {'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
+        secondary=await check_download(self.archive_worker.disk,self.mount.root,self.secondary_gate,
+            work_type='illust',discovery_type='related_follow')
+        return {'secondary_images_enabled':self.archive_worker.disk.secondary_images_ready,
+                'secondary_images_ready':mounted and self.initialized and secondary.allowed,
+                'secondary_images_reason':secondary.reason if mounted else 'mount_unavailable',
+                'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
                 'archive_queue':await self.archive_worker.queue.status(),'compression_queue':await self.compression.queue.status(),
                 'auxiliary_accounts':self.archive_worker.auxiliary.status() if self.archive_worker.auxiliary else {'configured':0,'busy':0,'auth_cooldown':0},
                 'sync_rollout_enabled':self.allow_sync,'compression_rollout_enabled':self.allow_compression,'original_reclaim_enabled':self.compression.allow_reclaim,'workers_running':len([t for t in self.tasks if not t.done()])}
@@ -258,12 +265,13 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
     if getattr(client,'public_only',False):
         raise ValueError('V10 assembly requires primary client')
     disk=disk_policy or DiskAdmissionPolicy()
-    if disk.secondary_images_ready:
-        raise ValueError('Secondary image rollout requires verified original cleanup (not yet enabled)')
+    if disk.secondary_images_ready and not (allow_compression and allow_reclaim):
+        raise ValueError('Secondary image rollout requires compression and original reclaim')
     if allow_reclaim and not allow_compression:raise ValueError('Reclaim requires compression rollout')
     storage=TransparentStorage(mount.root,codec,mount_guard=mount)
     aq=ArchiveDispatchQueue(redis,max_pending=archive_capacity)
     cq=CompressionQueue(redis,max_pending=compression_capacity,default_paused=True)
+    secondary_gate=SecondaryImageGate(cq,enabled=disk.secondary_images_ready)
 
     async def compression_admission(asset):
         try:mount.check()
@@ -278,17 +286,17 @@ def assemble_runtime(*,sessions,redis,client,materializer,storage_root:Path,moun
     archive=ArchiveService(sessions,redis,client,materializer,storage,compression,primary=True)
     profiles=AuthorProfileService(sessions,redis,client,AvatarStorage(mount.root,avatar_http_client,mount_guard=mount),
                                   main_account_id=main_account_id,disk_policy=disk) if avatar_http_client is not None else None
-    sync=SyncService(sessions,redis,client,aq,main_account_id=main_account_id,archive_root=mount.root,disk_policy=disk,profiles=profiles)
+    sync=SyncService(sessions,redis,client,aq,main_account_id=main_account_id,archive_root=mount.root,disk_policy=disk,profiles=profiles,secondary_gate=secondary_gate)
     auxiliary_services=[]
     for aid,helper,helper_materializer in auxiliary_clients:
         if positive_id(aid)==positive_id(main_account_id) or Path(helper_materializer.root).resolve()!=mount.root:
             raise ValueError('Invalid auxiliary archive identity or root')
         auxiliary_services.append((aid,ArchiveService(sessions,redis,helper,helper_materializer,storage,compression,primary=False)))
     pool=AuxiliaryArchivePool(auxiliary_services)
-    worker=ArchiveWorker(sessions,aq,archive,client=client,main_account_id=main_account_id,mount=mount,disk_policy=disk,auxiliary=pool)
+    worker=ArchiveWorker(sessions,aq,archive,client=client,main_account_id=main_account_id,mount=mount,disk_policy=disk,auxiliary=pool,secondary_gate=secondary_gate)
     library=LibraryService(sessions,storage,DecodedCache())
     return V10Runtime(sessions=sessions,redis=redis,mount=mount,account_id=main_account_id,deployment_id=deployment_id,
                       sync=sync,archive_worker=worker,compression=compression,profiles=profiles,library=library,
                       allow_compression=allow_compression,archive_workers=archive_workers,
                       compression_workers=compression_workers,poll_seconds=poll_seconds,allow_sync=allow_sync,
-                      database_identity=database_identity,require_empty_redis=require_empty_redis)
+                      database_identity=database_identity,require_empty_redis=require_empty_redis,secondary_gate=secondary_gate)

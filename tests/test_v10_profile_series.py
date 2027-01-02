@@ -227,3 +227,26 @@ async def test_profile_backfill_includes_disabled_author(sys):
     assert await profiles.missing_batch(after_id='11')==['12']
     await sys.control.set_paused(True)
     assert await profiles.missing_batch()==[]
+
+
+async def test_secondary_series_waits_for_compression_without_skipping_members(sys):
+    from app.queues.compression import CompressionQueue
+    from app.services.v10_download_admission import SecondaryImageGate
+    cq=CompressionQueue(sys.redis,default_paused=True)
+    gate=SecondaryImageGate(cq,enabled=True)
+    gate.mark_verified()
+    sys.service.secondary_gate=gate
+    async with sys.sessions() as s:
+        await ArchiveRepository(s).author(11,discovery_type='related_follow')
+        sid=(await SeriesRepository(s).subscribe('manga',42,account_id=10)).id
+        await s.commit()
+    assert (await sys.service.step(sid)).outcome=='discovered'
+    assert (await sys.service.step(sid)).reason=='secondary_compression_paused'
+    assert (await sys.q.status())['queued']==0
+    await cq.pause(False)
+    assert (await sys.service.step(sid)).reason=='full'
+    assert (c:=await sys.q.claim()).pixiv_id==7
+    assert await sys.q.finish(c)
+    assert (await sys.service.step(sid)).outcome=='complete'
+    assert (await sys.q.claim()).pixiv_id==8
+    assert sys.client.calls==[42]

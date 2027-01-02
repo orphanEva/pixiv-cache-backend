@@ -52,7 +52,8 @@ class RuntimeMaterializer(Materializer):
         return path, files
 
 @pytest.fixture
-async def system(tmp_path):
+async def system(tmp_path,request):
+    secondary=getattr(request,"param",False)
     engine = create_async_engine('sqlite+aiosqlite:///:memory:')
     async with engine.begin() as c:
         await c.run_sync(V10Base.metadata.create_all)
@@ -65,10 +66,10 @@ async def system(tmp_path):
     materializer = RuntimeMaterializer(tmp_path)
     runtime = assemble_runtime(sessions=sessions,redis=redis,client=client,materializer=materializer,
             storage_root=tmp_path,mount_point=mount,main_account_id=10,deployment_id='test',
-            codec=TestCodec(),disk_policy=DiskAdmissionPolicy(3,2,1),
-            allow_compression=True,poll_seconds=.02)
+            codec=TestCodec(),disk_policy=DiskAdmissionPolicy(3,2,1,secondary_images_ready=secondary),
+            allow_compression=True,allow_reclaim=secondary,poll_seconds=.02)
     async with sessions() as s:
-        author=await SubscriptionRepository(s).observe_author(1,reason='direct_bookmark')
+        author=await SubscriptionRepository(s).observe_author(1,reason='related_follow' if secondary else 'direct_bookmark')
         author.include_novel=False
         await s.commit()
     await runtime.initialize()
@@ -438,3 +439,27 @@ async def test_repair_reclaimed_corrupt_payload_exact_original(system,monkeypatc
     async with s.sessions() as db:
         from app.models.v10 import WorkVersion
         assert len((await db.scalars(select(WorkVersion))).all())==1
+
+@pytest.mark.parametrize('system',[True],indirect=True)
+async def test_secondary_worker_requires_verified_and_resumed_compression(system):
+    s=system
+    await s.r.set_sync_paused(False)
+    s.r.archive_worker.delay_ms=1
+    assert (await s.r.status())['secondary_images_reason']=='secondary_images_not_ready'
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).reason=='secondary_images_not_ready'
+    assert s.client.calls==0
+    s.r.secondary_gate.mark_verified()  # simulated successful startup probe
+    await asyncio.sleep(.02)
+    assert (await s.r.status())['secondary_images_reason']=='secondary_compression_paused'
+    assert (await s.r.archive_tick()).reason=='secondary_compression_paused'
+    assert s.client.calls==0
+    await asyncio.sleep(.02)
+    await s.r.set_compression_paused(False)
+    assert (await s.r.status())['secondary_images_ready']
+    assert (await s.r.archive_tick()).outcome=='archived'
+    assert s.client.calls==1
+    await s.r.set_compression_paused(True)
+    assert await enqueue(s)=='queued'
+    assert (await s.r.archive_tick()).outcome=='already_archived'
+    assert s.client.calls==1

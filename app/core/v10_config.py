@@ -33,6 +33,7 @@ class V10Settings(BaseSettings):
     enable_sync: bool = False
     enable_compression: bool = False
     reclaim_originals: bool = False
+    enable_secondary_images: bool = False
     request_interval_seconds: float = Field(2, ge=1, le=60)
     archive_workers: int = Field(2, ge=1, le=8)
     compression_workers: int = Field(4, ge=1, le=12)
@@ -86,6 +87,8 @@ class V10Settings(BaseSettings):
             raise ValueError('Disk thresholds must be strictly ordered')
         if self.reclaim_originals and not self.enable_compression:
             raise ValueError('Original reclaim requires compression rollout')
+        if self.enable_secondary_images and not (self.enable_compression and self.reclaim_originals):
+            raise ValueError('Secondary images require compression and original reclaim rollout')
         if self.compression_workers*self.codec_threads>24:
             raise ValueError('Compression threads exceed current 24-thread safety budget')
         return self
@@ -93,7 +96,8 @@ class V10Settings(BaseSettings):
     def disk_policy(self):
         return DiskAdmissionPolicy(self.secondary_image_min_free_gib*GIB,
                                    self.all_image_min_free_gib*GIB,
-                                   self.all_archive_min_free_gib*GIB)
+                                   self.all_archive_min_free_gib*GIB,
+                                   secondary_images_ready=self.enable_secondary_images)
 
     def adapter_settings(self):
         """Fixed internal knobs for the reused read-only transport/materializer.
