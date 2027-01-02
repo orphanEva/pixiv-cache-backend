@@ -48,6 +48,20 @@ def mock(route):
         return route.fulfill(status=200,content_type="image/png",body=PNG)
     if p=="/api/auth/check": return send({"authenticated":True})
     if p=="/api/sync/status": return send(sync)
+    if p=="/api/monitor":
+        active=dict(worker="archive_1",phase="downloading",account_id="11",pixiv_id="456",
+                    work_type="manga",title="运行中的漫画",page_done=3,page_total=9,elapsed_seconds=5)
+        compressed=dict(worker="compression_0",phase="compressing",file_id=44,filename="4.png",
+                        work_type="manga",bytes_original=2000000,elapsed_seconds=2)
+        return send(dict(observed_at=1800000000,active=[active,compressed],
+            accounts=[dict(account_id="10",role="primary",auth_cooldown=None,tasks=[]),
+                      dict(account_id="11",role="auxiliary",auth_cooldown=0,tasks=[active])],
+            archive=dict(running=[dict(key="10:illust:456",pixiv_id="456",work_type="manga",attempts=0)],
+                         queued=[],delayed=[dict(key="10:illust:789",pixiv_id="789",work_type="illust",
+                         attempts=1,reason="secondary_images_not_ready",retry_at=1800000060)]),
+            compression=dict(running=[dict(file_id=44,attempts=0)],normal=[],backfill=[],delayed=[]),
+            recent=[dict(event_id="e1",worker="compression_1",outcome="compressed",file_id=45,
+                         finished_at=1800000000,elapsed_seconds=4,bytes_original=2000000,bytes_compressed=1000000)]))
     if p in ("/api/sync/pause","/api/sync/resume"):
         sync["sync_paused"]=p.endswith("pause");return send({"paused":sync["sync_paused"]})
     if p=="/api/library/authors": return send({"items":[author],"next_cursor":None})
@@ -102,6 +116,10 @@ def main():
             page.goto(f"http://127.0.0.1:{server.server_port}")
             page.get_by_label("API Key").fill(KEY);page.get_by_role("button",name="登录",exact=True).click()
             expect(page.get_by_role("heading",name="同步与队列")).to_be_visible()
+            expect(page.get_by_text("运行中的漫画",exact=True).first).to_be_visible()
+            expect(page.get_by_text("3 / 9 页已完成",exact=True)).to_be_visible()
+            page.get_by_role("button",name="延迟重试",exact=True).click()
+            expect(page.get_by_text("间接作者图片未开放",exact=False)).to_be_visible()
             page.get_by_role("button",name="一键暂停同步").click();expect(page.get_by_role("button",name="恢复同步")).to_be_visible()
             page.get_by_role("button",name="恢复同步").click();expect(page.get_by_role("button",name="一键暂停同步")).to_be_visible()
             page.get_by_role("button",name="作者",exact=True).click();page.get_by_role("button",name="测试作者",exact=False).click()
@@ -120,6 +138,8 @@ def main():
             expect(page.get_by_role("button",name="从上次断点继续")).to_be_visible();page.get_by_role("button",name="从上次断点继续").click()
             expect(page.get_by_role("status")).to_contain_text("本批处理完成")
             page.get_by_role("button",name="压缩管理",exact=True).click();page.get_by_role("button",name="暂停压缩").click();expect(page.get_by_role("button",name="恢复压缩")).to_be_visible()
+            expect(page.get_by_text("4.png",exact=True)).to_be_visible()
+            expect(page.get_by_text("节省 50.0%",exact=False)).to_be_visible()
             page.get_by_role("button",name="读取失败任务").click();expect(page.get_by_text("TestHold")).to_be_visible();page.get_by_role("button",name="重试",exact=True).click()
             page.get_by_role("button",name="开始审计").click();expect(page.get_by_text("verified",exact=True)).to_be_visible()
             page.get_by_role("button",name="资源统计",exact=True).click();expect(page.get_by_text("作品总数")).to_be_visible(timeout=8000)
