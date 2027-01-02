@@ -54,8 +54,8 @@ class ArchiveStorageError(PixivRemoteError):
     status_code = 507
 
 
-class ArchiveMaintenanceError(PixivRemoteError):
-    """归档处于维护冻结状态，当前写操作需要稍后重试。"""
+class ArchiveMaintenanceError(PixivUnavailableError):
+    """归档写入租约失效，当前写操作必须停止并稍后重试。"""
 
     status_code = 503
 

@@ -144,3 +144,29 @@ uses OpenAPI paths. Final targeted runs: MCP server 8 passed and V10 cleanup
 + boot 24 passed. Thus 405 distinct cases passed across runs, two skipped
 (real JXL tools and optional real services). Real FFmpeg offline conversion
 passed. Docker/MySQL/Redis/codec CI job not run locally.
+
+### Checkpoint 16: shared adapter cleanup and active writer fence
+
+Retire remote bookmark/watch mutations and credential hot reload; App SDK
+rejects non-read methods except OAuth refresh, Web identity is read-only.
+Remove the obsolete environment account pool loader and implicit global
+Redis connector. Keep V10's explicit primary plus helper profiles and
+public-only evidence checks. Remove legacy backup freeze, unused preview
+regeneration and remaining related fallback fields (35 to 24). Wire V10
+work/queue leases to filesystem write guards using a task-local fence,
+including the thread context and mounted storage admission. Add
+regression tests for denied mutations, explicit Redis, queue claim loss,
+known writer loss, mount admission and stale context. No schema, Redis
+namespaces, compression eligibility, secondary image rollout, MCP or
+production changes.
+
+Checkpoint 15 GitHub Actions run 53245691925 subsequently completed:
+unit 406 passed / 1 skipped (real JXL tools installed), real disposable
+MySQL 8.0.22 and Redis integration 1 passed, and Docker build, standalone
+MCP build, FFmpeg smoke, JXL version checks and Compose validation all
+passed. This is CI validation, not production acceptance.
+
+Checkpoint 16 local: 382 passed / 2 skipped in the non-stdio test suite,
+8 standalone MCP server tests passed using the native virtual environment.
+390 distinct tests passed; the optional disposable services and real JXL
+tests were skipped locally. Latest CI pending at commit time.

@@ -76,21 +76,18 @@ async def test_initial_ugoira_extraction_and_hash_leave_event_loop_available(ini
 @pytest.mark.asyncio
 async def test_initial_preview_cannot_publish_after_writer_lease_loss(initial_storage, monkeypatch):
     storage, snapshot = initial_storage
-    lost = False
-
-    async def alive():
-        if lost:
-            raise ArchiveMaintenanceError("writer lease lost")
+    from app.storage.v10_writer_guard import bind_writer
+    from test_v10_writer_guard import Lease
+    lease = Lease()
 
     async def convert(paths, frames, target, output):
-        nonlocal lost
         output.write_bytes(b"complete")
-        lost = True
+        lease.owned = False
 
-    monkeypatch.setattr(module, "require_writer_alive", alive)
     monkeypatch.setattr(storage, "_convert_ugoira_to_mp4", convert)
-    with pytest.raises(ArchiveMaintenanceError):
-        await storage.materialize(snapshot, 1)
+    with bind_writer(lease):
+        with pytest.raises(ArchiveMaintenanceError):
+            await storage.materialize(snapshot, 1)
     assert not storage.version_dir(WorkType.UGOIRA, 77, 1).exists()
 
 
@@ -164,3 +161,12 @@ async def test_repeated_cancellation_waits_for_filesystem_thread_before_cleanup(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert written.read_bytes() == b"finished"
+
+
+@pytest.mark.asyncio
+async def test_mounted_storage_requires_bound_writer(initial_storage):
+    storage,snapshot=initial_storage
+    storage.mount_guard=object()
+    with pytest.raises(ArchiveMaintenanceError,match='V10 writer lease'):
+        await storage.materialize(snapshot,1)
+    assert not storage.version_dir(WorkType.UGOIRA,77,1).exists()

@@ -381,3 +381,32 @@ CI is switched to V10 build and test targets, including a disposable
 MySQL 8.0.22/Redis job and codec tools. CI execution and actual production
 cutover remain separate gates. Never use old local override files or
 delete MySQL/Redis/archives during preparation.
+
+## Checkpoint 16: read-only transport and V10 writer fencing
+
+The App and Web adapters no longer expose bookmark additions, series watch
+writes, old multi-account environment profiles, hot credential reload or
+standalone legacy preview regeneration. The App SDK transport blocks all
+non-GET requests except an exact OAuth refresh-token endpoint request.
+The Web identity verification is GET-only; existing reads of bookmarks,
+following, watched series and inline assets remain available. Credentials
+are loaded once at startup; change them by restarting the approved
+deployment, not a hot account switch. The standalone MCP adapter is
+unchanged and remains incompatible with the retired V9 HTTP operations.
+
+A positive-pacing limiter without an explicitly injected Redis client now
+fails closed: no implicit localhost Redis DB 0 connector remains. Production
+uses only the validated V10 Redis URL. Existing primary/helper global
+rate-limit buckets and authentication cooldown semantics are unchanged.
+
+Legacy backup freeze/writer classes are removed. ArchiveService binds a
+task-local V10 writer fence while holding the existing Redis work lease
+and filesystem stripe lock. The fence checks current work ownership and,
+when invoked by an archive worker, renews/verifies the queue claim as well.
+Publication and DB registration reject a lost lease; local threaded
+filesystem operations check known lease loss, and mount identity remains
+checked. Production mounted materialization/repair candidate creation
+requires the bound writer. This is not a cross-system atomic transaction:
+an interruption after filesystem publication but before SQL registration
+may leave an unregistered candidate for reconciliation. No automatic
+deletion of uncertain candidates or existing archives is introduced.

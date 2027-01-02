@@ -63,3 +63,11 @@ async def test_limiter_fails_closed_when_redis_is_unavailable():
             raise ConnectionError('offline')
     with pytest.raises(PixivUnavailableError, match='limiter'):
         await PixivRateLimiter(BrokenRedis(), interval_seconds=1).wait()
+
+
+@pytest.mark.asyncio
+async def test_positive_pacing_without_injected_redis_fails_closed():
+    limiter=PixivRateLimiter(interval_seconds=1)
+    with pytest.raises(PixivUnavailableError,match='limiter is unavailable'):
+        await limiter.wait()
+    assert limiter.redis is None

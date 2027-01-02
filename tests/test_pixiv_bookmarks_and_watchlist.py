@@ -5,8 +5,6 @@ import requests
 from app.clients.pixivpy_client import PixivPyClient
 from app.clients.pixiv_web_client import PixivWebClient
 from app.core.errors import PixivAuthError, PixivRemoteError, PixivRestrictedError, PixivUnavailableError
-from app.models.work import WorkType
-from app.schemas.pixiv import RemoteSnapshot
 
 
 class Limiter:
@@ -21,63 +19,6 @@ class Limiter:
         pass
     async def mark_auth_failure(self):
         pass
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', [WorkType.ILLUST, WorkType.NOVEL])
-async def test_bookmark_checks_only_detail_then_adds_private(monkeypatch, kind):
-    client = PixivPyClient(rate_limiter=Limiter())
-    calls = []
-    async def call(method, *args, **kwargs):
-        calls.append((method.__name__, args, kwargs))
-        if len(calls) == 1:
-            return {'id': 42, 'is_bookmarked': False}
-        return {}
-    monkeypatch.setattr(client, '_call', call)
-    assert await client.ensure_bookmarked(42, kind) is True
-    prefix = 'novel' if kind == WorkType.NOVEL else 'illust'
-    assert [row[0] for row in calls] == [prefix + '_detail', prefix + '_bookmark_add']
-    assert calls[1][2] == {'restrict': 'private'}
-
-
-@pytest.mark.asyncio
-async def test_existing_bookmark_snapshot_skips_read_and_write(monkeypatch):
-    client = PixivPyClient(rate_limiter=Limiter())
-    async def forbidden(*args, **kwargs):
-        pytest.fail('existing bookmark must not be read/written again')
-    monkeypatch.setattr(client, '_call', forbidden)
-    snapshot = RemoteSnapshot(pixiv_id=42, work_type=WorkType.NOVEL,
-                              version_token='x', metadata={'is_bookmarked': True})
-    assert await client.ensure_bookmarked(42, WorkType.NOVEL, snapshot=snapshot) is False
-
-
-@pytest.mark.asyncio
-async def test_missing_bookmark_state_never_writes(monkeypatch):
-    client = PixivPyClient(rate_limiter=Limiter())
-    async def call(method, *args, **kwargs):
-        assert method == client.api.novel_detail
-        return {'id': 42}
-    monkeypatch.setattr(client, '_call', call)
-    with pytest.raises(PixivRemoteError, match='bookmark state'):
-        await client.ensure_bookmarked(42, WorkType.NOVEL)
-
-
-def test_novel_bookmark_uses_verified_app_endpoint(monkeypatch):
-    client = PixivPyClient(rate_limiter=Limiter())
-    client.api.set_auth('offline-test-access-token')
-    sent = []
-    def request(url, **kwargs):
-        sent.append((url, kwargs))
-        response = requests.Response()
-        response.status_code = 200
-        response._content = b'{}'
-        return response
-    monkeypatch.setattr(client.api.requests, 'post', request)
-    client.api.novel_bookmark_add(42, restrict='private')
-    assert len(sent) == 1
-    assert sent[0][0] == 'https://app-api.pixiv.net/v2/novel/bookmark/add'
-    assert sent[0][1]['data'] == {'novel_id': 42, 'restrict': 'private'}
-    assert sent[0][1]['headers']['Authorization'] == 'Bearer offline-test-access-token'
 
 
 @pytest.mark.asyncio

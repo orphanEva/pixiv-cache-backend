@@ -127,14 +127,10 @@ class PixivWebClient:
             user_id, _ = await self._session(force=force)
             return {'user_id': user_id}
 
-    async def _authenticated_request(self, method: str, path: str, *,
-                                     generation: int, csrf: str | None = None,
-                                     payload: dict | None = None) -> httpx.Response:
+    async def _authenticated_read(self, path: str, *, generation: int) -> httpx.Response:
         if generation != self._cookie_generation or not self.configured:
             raise PixivAuthError('Pixiv Web credentials changed; restart this account operation')
         headers = self._headers()
-        if csrf is not None:
-            headers['x-csrf-token'] = csrf
         if path in {'/settings/account', '/'}:
             headers['Accept'] = 'text/html,application/xhtml+xml'
         await self.rate_limiter.wait()
@@ -144,7 +140,7 @@ class PixivWebClient:
             async with httpx.AsyncClient(base_url='https://www.pixiv.net', headers=headers,
                     follow_redirects=False, transport=self._transport,
                     timeout=httpx.Timeout(self.settings.download_timeout_seconds)) as client:
-                response = await client.request(method, path, json=payload)
+                response = await client.get(path)
         except httpx.RequestError:
             raise PixivUnavailableError('Pixiv Web request failed') from None
         if response_is_challenge(response):
@@ -174,7 +170,7 @@ class PixivWebClient:
         # Settings uses Next.js; the root page also supports the legacy/mobile
         # bootstrap containers. A login redirect is always a hard auth failure.
         for path in ('/settings/account', '/'):
-            response = await self._authenticated_request('GET', path, generation=generation)
+            response = await self._authenticated_read(path, generation=generation)
             if response.status_code >= 400:
                 raise PixivAuthError('Pixiv Web account verification failed; update PIXIV_COOKIE')
             try:
@@ -185,66 +181,6 @@ class PixivWebClient:
             self._session_checked_at = time.monotonic()
             return user_id, token
         raise PixivAuthError('Pixiv Web did not return a verified account and CSRF token')
-
-    async def ensure_series_followed(self, series_type: str, series_id: int, *,
-                                     expected_user_id: str | int) -> bool:
-        """Follow only an unwatched series using a verified same-account session."""
-        if series_type not in {'novel', 'manga'} or series_id <= 0:
-            raise ValueError('Invalid series type/id')
-        async with self._session_lock:
-            user_id, csrf = await self._session()
-            if user_id != str(expected_user_id):
-                raise PixivAuthError('Pixiv App and Web account mismatch; update credentials')
-            generation = self._cookie_generation
-            detail_path = (f'/ajax/novel/series/{series_id}' if series_type == 'novel'
-                           else f'/ajax/series/{series_id}?p=1')
-            response = await self._authenticated_request('GET', detail_path, generation=generation)
-            body = self._series_body(response)
-            if series_type == 'novel':
-                state = body.get('isWatched') if str(body.get('id')) == str(series_id) else None
-            else:
-                page = body.get('page') or {}
-                state = page.get('isWatched') if isinstance(page, dict) and str(page.get('seriesId')) == str(series_id) else None
-                if not isinstance(state, bool):
-                    state = next((item.get('isWatched') for item in body.get('illustSeries', [])
-                                  if isinstance(item, dict) and str(item.get('id')) == str(series_id)), None)
-            if state is True:
-                return False
-            if state is not False:
-                raise PixivRemoteError('Pixiv did not return a verified series watch state')
-            endpoint_kind = 'novel' if series_type == 'novel' else 'illust'
-            for attempt in range(2):
-                if user_id != str(expected_user_id) or generation != self._cookie_generation:
-                    raise PixivAuthError('Pixiv Web account changed before series write')
-                response = await self._authenticated_request('POST',
-                    f'/ajax/{endpoint_kind}/series/{series_id}/watch',
-                    generation=generation, csrf=csrf, payload={})
-                if response.status_code == 403 and attempt == 0:
-                    user_id, csrf = await self._session(force=True)
-                    continue
-                self._series_body(response, writing=True)
-                return True
-        raise PixivAuthError('Pixiv Web series write failed')
-
-    @staticmethod
-    def _series_body(response: httpx.Response, *, writing: bool = False):
-        if response.status_code == 403:
-            error = PixivAuthError if writing else PixivRestrictedError
-            raise error('Pixiv denied this series request')
-        if response.status_code == 404:
-            raise PixivNotFoundError('Pixiv series not found')
-        if response.status_code >= 400:
-            raise PixivRemoteError('Pixiv series request failed')
-        try:
-            data = response.json()
-        except ValueError:
-            raise PixivAuthError('Pixiv Web did not return an authenticated response') from None
-        if not isinstance(data, dict) or data.get('error') is not False:
-            raise PixivRemoteError('Pixiv rejected the series request')
-        body = data.get('body')
-        if not writing and not isinstance(body, dict):
-            raise PixivRemoteError('Invalid Pixiv series response')
-        return body
 
     @property
     def configured(self) -> bool:

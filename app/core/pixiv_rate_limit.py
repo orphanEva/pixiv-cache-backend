@@ -134,8 +134,7 @@ class PixivRateLimiter:
 
     def _redis(self):
         if self.redis is None:
-            from app.core.redis_client import get_redis
-            self.redis = get_redis()
+            raise PixivUnavailableError('Explicit V10 Redis limiter dependency required')
         return self.redis
 
     async def wait(self) -> None:

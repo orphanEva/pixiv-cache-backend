@@ -307,3 +307,13 @@ async def test_repair_lease_guard_failure_before_publication(system,monkeypatch)
         await system.service.archive('illust',42,recheck=True,repair=True,before_download=before)
     assert not path.exists() and len(gates)==2 and len(await versions(system))==1
     assert not list(path.parent.glob('.repair-*'))
+
+
+async def test_lost_queue_claim_prevents_registration(system):
+    from app.core.errors import ArchiveMaintenanceError
+    async def claim_guard():
+        if system.materializer.calls:
+            raise RuntimeError('lost queue claim')
+    with pytest.raises(ArchiveMaintenanceError,match='writer lease lost'):
+        await system.service.archive('illust',42,claim_guard=claim_guard)
+    assert not await versions(system)

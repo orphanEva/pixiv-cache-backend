@@ -130,7 +130,7 @@ class ArchiveWorker:
                 try:
                     if positive_id(await active_client.get_authenticated_user_id())!=active_account:
                         raise PixivAuthenticationError('Auxiliary account mismatch')
-                    result=await slot.archive.archive(claim.kind,claim.pixiv_id,recheck=False,before_download=before_download)
+                    result=await slot.archive.archive(claim.kind,claim.pixiv_id,recheck=False,before_download=before_download,claim_guard=guard)
                     used_primary=False
                 except (PixivAuthError,PixivAuthenticationUnavailableError):
                     auth_failed=True
@@ -148,7 +148,7 @@ class ArchiveWorker:
                 if work is None or recheck:
                     if positive_id(await active_client.get_authenticated_user_id())!=active_account:
                         raise PixivAuthenticationError('Primary account mismatch')
-                result=await self.archive.archive(claim.kind,claim.pixiv_id,recheck=recheck,before_download=before_download,repair=claim.repair)
+                result=await self.archive.archive(claim.kind,claim.pixiv_id,recheck=recheck,before_download=before_download,repair=claim.repair,claim_guard=guard)
             if result.outcome=='needs_repair':
                 return await terminal('local_repair_required','MissingRegisteredFile',local=True)
             if result.outcome=='repair_version_changed':

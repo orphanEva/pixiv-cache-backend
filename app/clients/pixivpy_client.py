@@ -21,7 +21,7 @@ from app.clients.pixiv_mapper import (
 from app.clients.pixiv_web_client import PixivWebClient
 from app.core.config import get_settings
 from app.core.pixiv_rate_limit import PixivRateLimiter, rate_limit_payload, response_is_rate_limit, response_is_challenge
-from app.clients.account_client_pool import require_public_work
+from app.clients.access_policy import require_public_work
 from app.core.errors import (
     PixivAuthError,
     PixivAuthenticationUnavailableError,
@@ -50,20 +50,18 @@ class _AccountMismatchError(PixivAuthError):
 
 class _StatusAwareAppAPI(AppPixivAPI):
     """Keep response status/headers before PixivPy discards them in JSON parsing."""
-    def requests_call(self, *args, **kwargs):
-        response = super().requests_call(*args, **kwargs)
+    def requests_call(self, method, url, headers=None, params=None, data=None, stream=False):
+        # SDK exposes account mutations even if our public adapter does not.
+        # Fail closed before sending any non-read request other than token refresh.
+        if method != 'GET' and not (
+                method == 'POST' and url == 'https://oauth.secure.pixiv.net/auth/token'
+                and isinstance(data, dict) and data.get('grant_type') == 'refresh_token'
+                and data.get('refresh_token') and 'password' not in data):
+            raise PixivAuthError('V10 Pixiv transport is read-only')
+        response = super().requests_call(method, url, headers, params, data, stream)
         if response.status_code >= 400:
             raise _PixivHTTPError(response)
         return response
-
-    def novel_bookmark_add(self, novel_id: int, restrict: str = 'private'):
-        # PixivPy 3.7.5 has only the illustration helper. The corresponding App
-        # endpoint/form is also implemented by tsubasa/pixiv.py (api.py).
-        response = self.no_auth_requests_call(
-            'POST', f'{self.hosts}/v2/novel/bookmark/add',
-            data={'novel_id': novel_id, 'restrict': restrict}, req_auth=True,
-        )
-        return self.parse_result(response)
 
 
 def _exception_response(exc: Exception):
@@ -97,14 +95,11 @@ class PixivPyClient(PixivClient):
     def __init__(self, *, rate_limiter: PixivRateLimiter | None = None,
                  refresh_token: str | None = None, cookie: str | None = None,
                  expected_user_id: str | None = None, public_only: bool = False, settings=None) -> None:
-        self._settings_override = settings
         self.settings = settings if settings is not None else get_settings()
         self.api = _StatusAwareAppAPI(timeout=self.settings.download_timeout_seconds)
         self.refresh_token = (self.settings.pixiv_refresh_token if refresh_token is None else refresh_token).strip()
         self.expected_user_id = expected_user_id if expected_user_id is not None else (getattr(self.settings, 'pixiv_primary_user_id', '').strip() or None)
         self.public_only = public_only
-        self._explicit_credentials = refresh_token is not None or cookie is not None or settings is not None
-        self._injected_rate_limiter = rate_limiter
         self.rate_limiter = rate_limiter or PixivRateLimiter(credential=self.refresh_token, settings=settings)
         self.web = PixivWebClient(cookie=self.settings.pixiv_cookie if cookie is None else cookie, rate_limiter=self.rate_limiter, settings=settings)
         self._auth_lock = asyncio.Lock()
@@ -418,36 +413,6 @@ class PixivPyClient(PixivClient):
             "web_cookie": {"configured": web.configured, "authenticated": web.authenticated, "status": web.status},
         }
 
-    async def recover_auth(self) -> dict:
-        """Revalidate manually configured credentials, never attempt account login."""
-        await self.reload_credentials()
-        return await self.auth_status()
-
-    async def reload_credentials(self) -> None:
-        """Explicitly reload current settings when idle; never hot-switch a write.
-
-        Settings may be refreshed by the application, or all processes can simply
-        be restarted after editing .env. No request silently reloads credentials.
-        """
-        if self._explicit_credentials:
-            raise PixivAuthError('Explicit account credentials require a process restart to reload')
-        if self._credentials_lock.locked():
-            raise PixivUnavailableError('Pixiv account operation is active; reload after it finishes')
-        async with self._credentials_lock:
-            if self._api_lock.locked() or self._auth_lock.locked():
-                raise PixivUnavailableError('Pixiv client is busy; reload after requests finish')
-            settings = get_settings()
-            token = settings.pixiv_refresh_token.strip()
-            limiter = self._injected_rate_limiter or PixivRateLimiter(credential=token)
-            web = PixivWebClient(cookie=settings.pixiv_cookie, rate_limiter=limiter,
-                                 transport=self.web._transport)
-            api = _StatusAwareAppAPI(timeout=settings.download_timeout_seconds)
-            self.api.requests.close()
-            self.settings, self.api, self.web = settings, api, web
-            self.expected_user_id = getattr(settings, 'pixiv_primary_user_id', '').strip() or None
-            self.refresh_token, self.rate_limiter = token, limiter
-            self._next_auth_at = 0.0
-
     async def get_account_identity(self, *, force: bool = True) -> dict:
         async with self._credentials_lock:
             app_id = str(await self.get_authenticated_user_id())
@@ -461,17 +426,6 @@ class PixivPyClient(PixivClient):
     async def get_authenticated_web_user_id(self, *, force: bool = False) -> int:
         async with self._credentials_lock:
             return int((await self.web.get_session_identity(force=force))['user_id'])
-
-    async def ensure_series_followed(self, series_type: str, series_id: int, *,
-                                     expected_user_id: str | int | None = None) -> bool:
-        if self.public_only:
-            raise PixivAuthError('Auxiliary archive account cannot modify follows')
-        async with self._credentials_lock:
-            app_id = str(await self.get_authenticated_user_id())
-            if expected_user_id is not None and str(expected_user_id) != app_id:
-                raise _AccountMismatchError('Pixiv account changed; restart this account operation')
-            return await self.web.ensure_series_followed(series_type, series_id,
-                                                         expected_user_id=app_id)
 
     async def get_novel_snapshot(self, pixiv_id: int) -> RemoteSnapshot:
         if self.public_only:
@@ -533,58 +487,6 @@ class PixivPyClient(PixivClient):
             logger.info("novel_inline_images_partial", extra={
                 "pixiv_id": snapshot.pixiv_id, "expected": len(refs), "resolved": len(snapshot.assets)})
         return snapshot
-
-    async def ensure_bookmarked(
-        self, pixiv_id: int, work_type: WorkType, *, restrict: str = 'private',
-        snapshot: RemoteSnapshot | None = None,
-        expected_user_id: str | int | None = None,
-    ) -> bool:
-        if self.public_only:
-            raise PixivAuthError('Auxiliary archive account cannot modify bookmarks')
-        async with self._credentials_lock:
-            return await self._ensure_bookmarked(pixiv_id, work_type, restrict=restrict,
-                snapshot=snapshot, expected_user_id=expected_user_id)
-
-    async def _ensure_bookmarked(
-        self, pixiv_id: int, work_type: WorkType, *, restrict: str = 'private',
-        snapshot: RemoteSnapshot | None = None,
-        expected_user_id: str | int | None = None,
-    ) -> bool:
-        """Bookmark only an unbookmarked work; preserve existing visibility/tags.
-
-        Returns True only if a bookmark was added. Checking novel metadata here
-        never downloads its text, so callers can run this before archival.
-        """
-        if pixiv_id <= 0 or restrict not in {'public', 'private'}:
-            raise ValueError('Invalid bookmark id/restrict')
-        kind = WorkType(work_type)
-        if snapshot is not None and snapshot.pixiv_id != pixiv_id:
-            raise ValueError('Bookmark snapshot does not match requested work')
-        expected = {}
-        if expected_user_id is not None:
-            if str(await self.get_authenticated_user_id()) != str(expected_user_id):
-                raise _AccountMismatchError('Pixiv account changed; restart this account operation')
-            expected['_expected_user_id'] = expected_user_id
-        # A local snapshot could have been fetched under a different account.
-        # Migration operations must query the destination's own bookmark state.
-        detail = snapshot.metadata if snapshot is not None and expected_user_id is None else {}
-        if not isinstance(detail.get('is_bookmarked'), bool):
-            method = self.api.novel_detail if kind == WorkType.NOVEL else self.api.illust_detail
-            data = to_dict(await self._call(method, pixiv_id, **expected))
-            collection = 'novel' if kind == WorkType.NOVEL else 'illust'
-            detail = data.get(collection, data) if isinstance(data, dict) else {}
-        state = detail.get('is_bookmarked') if isinstance(detail, dict) else None
-        if state is True:
-            return False
-        if state is not False:
-            # Missing permission/bookmark metadata must not accidentally update
-            # an existing bookmark's public/private setting.
-            raise PixivRemoteError('Pixiv did not return a bookmark state')
-        method = self.api.novel_bookmark_add if kind == WorkType.NOVEL else self.api.illust_bookmark_add
-        await self._call(method, pixiv_id, restrict=restrict, **expected)
-        if snapshot is not None:
-            snapshot.metadata['is_bookmarked'] = True
-        return True
 
     async def discover_followed_series(self, series_type: str = 'novel') -> list[dict]:
         """Enumerate all pages of the account's Web watchlist, fail on truncation."""
@@ -653,7 +555,7 @@ class PixivPyClient(PixivClient):
 
     async def discover_novel_series(self, series_id: int) -> dict:
         """遍历 PixivPy novel_series 的 last_order 游标，禁止静默截断。"""
-        settings = self._settings_override if self._settings_override is not None else get_settings()
+        settings = self.settings
         seen_ids: set[int] = set()
         seen_cursor: set[str] = set()
         works: list[dict] = []
@@ -711,7 +613,7 @@ class PixivPyClient(PixivClient):
 
     async def discover_manga_series(self, series_id: int) -> dict:
         """遍历漫画 Web AJAX；页数据不可信时不返回不完整结果。"""
-        settings = self._settings_override if self._settings_override is not None else get_settings()
+        settings = self.settings
         seen: set[int] = set()
         works: list[dict] = []
         meta: dict = {}

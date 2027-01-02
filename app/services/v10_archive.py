@@ -23,6 +23,7 @@ from app.core.errors import (
 from app.core.redis_lock import RenewingRedisLock
 from app.repositories.v10_archive import ArchiveRepository, RegisteredFile, namespace, V10Conflict
 from app.storage.transparent_storage import Asset
+from app.storage.v10_writer_guard import bind_writer, get_current_writer
 from app.services.v10_repair import RepairService
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,11 @@ class ArchiveService:
         self.repair_service=RepairService(storage,materializer)
 
     async def _guard(self, lease):
+        self.storage._check_mount()
+        writer=get_current_writer()
+        if writer is not None and writer.lease is lease:
+            await writer.verify()
+            return
         lease.ensure_alive()
         if not await lease.lock.owned():
             raise PixivUnavailableError('Archive lease no longer owned')
@@ -119,13 +125,14 @@ class ArchiveService:
             await session.commit()
         return await self._result(outcome, work, version, queue=True, status='active')
 
-    async def archive(self, kind, pixiv_id, *, recheck=False, before_download=None, repair=False):
+    async def archive(self, kind, pixiv_id, *, recheck=False, before_download=None, repair=False, claim_guard=None):
         if repair and (not recheck or not self.primary):
             raise PrimaryArchiveRequired("Repair requires explicit primary recheck")
         kind = namespace(kind)
         pixiv_id = int(pixiv_id)
         if pixiv_id <= 0:
             raise ValueError('Expected positive Pixiv identity')
+        self.storage._check_mount()
         lease = RenewingRedisLock(self.redis, f'pixiv:v10:archive:{kind}:{pixiv_id}',
                                   ttl_seconds=120, wait_seconds=2)
         if not await lease.acquire():
@@ -135,6 +142,7 @@ class ArchiveService:
             # Bounded set of filesystem locks independent of Redis TTL.
             # V10 writers sharing the same local archive cannot overlap even
             # after a stalled network connection or expired Redis lease.
+            self.storage._check_mount()
             directory = self.storage.root / '.v10-archive-locks'
             directory.mkdir(exist_ok=True)
             if directory.resolve() != directory:
@@ -145,7 +153,8 @@ class ArchiveService:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise PixivUnavailableError('Archive writer busy') from exc
-            return await self._archive(lease, kind, pixiv_id, recheck=recheck, before_download=before_download,repair=repair)
+            with bind_writer(lease, claim_guard):
+                return await self._archive(lease, kind, pixiv_id, recheck=recheck, before_download=before_download,repair=repair)
         finally:
             if fd is not None:
                 os.close(fd)

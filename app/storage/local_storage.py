@@ -17,7 +17,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.errors import ArchiveMaintenanceError, ArchiveStorageError, PixivUnavailableError
-from app.core.maintenance import get_current_writer, require_writer_alive
+from app.storage.v10_writer_guard import get_current_writer, require_writer_alive
 from app.core.pixiv_rate_limit import PixivRateLimiter, response_is_challenge
 from app.models.work import WorkType
 from app.clients.novel_images import safe_image_url, image_version_token
@@ -47,74 +47,6 @@ class LocalStorage:
         actual_sha, actual_size = self._hash_file(path)
         return actual_size == size_bytes and actual_sha.lower() == sha256.lower()
 
-    async def rebuild_ugoira_preview(
-        self, *, pixiv_id: int, version_no: int, zip_path: Path,
-        metadata_path: Path, zip_sha256: str, zip_size_bytes: int,
-        metadata_sha256: str, metadata_size_bytes: int, before_publish=None,
-        progress=None,
-    ) -> dict:
-        """Build one derivative solely from verified, already archived sources.
-
-        The caller holds the work/maintenance guards. It registers the returned
-        asset in the same history version after this atomic filesystem publish.
-        """
-        target = self.version_dir(WorkType.UGOIRA, pixiv_id, version_no)
-        expected = self.root.resolve() / "ugoira" / str(pixiv_id) / "versions" / str(version_no)
-        if target.is_symlink() or target.resolve() != expected or not target.is_dir():
-            raise ArchiveStorageError("Unsafe or missing archived Ugoira version directory")
-        if any(path.parent.resolve() != expected for path in (zip_path, metadata_path)):
-            raise ArchiveStorageError("Ugoira source assets do not belong to the requested version")
-        await require_writer_alive()
-        self._ensure_disk_space()
-        scratch = Path(tempfile.mkdtemp(prefix=".mp4-", dir=target))
-        try:
-            def prepare():
-                if zip_size_bytes > self.settings.max_asset_bytes:
-                    raise ValueError("Archived Ugoira ZIP exceeds configured size limit")
-                if metadata_size_bytes > min(self.settings.max_asset_bytes, 16 * 1024 * 1024):
-                    raise ValueError("Ugoira metadata exceeds configured size limit")
-                if not self.validate_local_asset(zip_path, zip_sha256, zip_size_bytes):
-                    raise ValueError("Archived Ugoira ZIP hash or size does not match its record")
-                if not self.validate_local_asset(metadata_path, metadata_sha256, metadata_size_bytes):
-                    raise ValueError("Archived Ugoira metadata hash or size does not match its record")
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                if not isinstance(metadata, dict) or str(metadata.get("pixiv_id")) != str(pixiv_id):
-                    raise ValueError("Ugoira metadata belongs to a different work")
-                if str(metadata.get("zip_sha256", "")).lower() != zip_sha256.lower():
-                    raise ValueError("Ugoira metadata references different ZIP bytes")
-                raw_frames = metadata.get("frames")
-                if not isinstance(raw_frames, list) or not 0 < len(raw_frames) <= self.settings.ugoira_max_frames:
-                    raise ValueError("Invalid Ugoira frame count")
-                frames = []
-                names = set()
-                for frame in raw_frames:
-                    if not isinstance(frame, dict) or type(frame.get("delay")) is not int or frame["delay"] <= 0:
-                        raise ValueError("Ugoira frame delays must be positive integer milliseconds")
-                    name = frame.get("file")
-                    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in names:
-                        raise ValueError("Invalid or duplicate Ugoira frame filename")
-                    names.add(name)
-                    frames.append(UgoiraFrame(file=name, delay=frame["delay"]))
-                return frames, self._extract_ugoira_frames(zip_path, frames, scratch / "frames")
-
-            frames, frame_paths = await self._local_thread(prepare)
-            if progress:
-                await progress("converting")
-            output = scratch / "preview.mp4"
-            await self._convert_ugoira_to_mp4(frame_paths, frames, scratch, output)
-            sha, size = await self._local_thread(self._hash_file, output)
-            if size <= 0 or size > self.settings.max_asset_bytes:
-                raise ArchiveStorageError("Generated MP4 is empty or exceeds configured size limit")
-            if before_publish:
-                await before_publish()
-            destination = target / "preview.mp4"
-            if destination.is_symlink():
-                raise ArchiveStorageError("Refusing to replace a symbolic-link preview")
-            os.replace(output, destination)
-            return self._asset(3, "ugoira_mp4", destination, sha, size, None)
-        finally:
-            await self._local_thread(shutil.rmtree, scratch, True)
-
     @staticmethod
     async def _local_thread(function, *args):
         # Wait for filesystem work before cleaning its temporary directory on
@@ -135,8 +67,9 @@ class LocalStorage:
                 raise asyncio.CancelledError
         return result
 
-    @staticmethod
-    def _check_local_writer() -> None:
+    def _check_local_writer(self) -> None:
+        if self.mount_guard:
+            self.mount_guard.check()
         writer = get_current_writer()
         if writer is not None:
             writer.check_alive()
@@ -167,6 +100,8 @@ class LocalStorage:
         return destination
 
     async def materialize(self, snapshot: RemoteSnapshot, version_no: int) -> tuple[str, list[dict]]:
+        if self.mount_guard and get_current_writer() is None:
+            raise ArchiveMaintenanceError('Mounted archive writes require a V10 writer lease')
         await require_writer_alive()
         if self.mount_guard:
             self.mount_guard.check()
@@ -179,10 +114,15 @@ class LocalStorage:
         target.mkdir(parents=True, exist_ok=False)
         try:
             if snapshot.work_type == WorkType.NOVEL:
-                return str(target), await self._write_novel_with_images(snapshot, target)
-            if snapshot.work_type == WorkType.UGOIRA:
-                return str(target), await self._write_ugoira(snapshot, target)
-            return str(target), await self._write_images(snapshot, target)
+                files = await self._write_novel_with_images(snapshot, target)
+            elif snapshot.work_type == WorkType.UGOIRA:
+                files = await self._write_ugoira(snapshot, target)
+            else:
+                files = await self._write_images(snapshot, target)
+            await require_writer_alive()
+            if self.mount_guard:
+                self.mount_guard.check()
+            return str(target), files
         except (Exception, asyncio.CancelledError):
             if self.mount_guard:
                 # Never clean a path on a replacement mount. Leave partial data for inspection.
@@ -243,7 +183,11 @@ class LocalStorage:
                 or destination.exists() or destination.is_symlink()
                 or not 0<=asset.original_size<=self.settings.max_asset_bytes):
             raise ArchiveStorageError('Unsafe or oversized repair candidate')
-        if self.mount_guard:self.mount_guard.check()
+        if self.mount_guard:
+            if get_current_writer() is None:
+                raise ArchiveMaintenanceError('Mounted repair requires a V10 writer lease')
+            self.mount_guard.check()
+        await require_writer_alive()
         self._ensure_disk_space(asset.original_size)
         if asset.file_type=='novel_txt' and snapshot.work_type==WorkType.NOVEL:
             if snapshot.text_content is None:
