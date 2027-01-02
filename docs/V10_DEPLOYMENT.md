@@ -153,6 +153,20 @@ PNG byte SHA in MySQL remains the original provenance hash; reconstructed PNG
 has equivalent native pixels/metadata but may differ byte-for-byte. JPEG
 returns original encoded bytes.
 
+Same-version compression concurrency: workers capture bounded raw snapshots
+under a shared version lock, then independently encode and round-trip verify
+private copies without holding that lock. The exclusive lock is only used
+to recheck file identity, publish the verified payload, and merge its entry
+into the latest durable manifest. A competing commit for the same file is
+verified rather than overwritten. Reclaim captures the committed entry and
+payload, verifies a private copy outside the lock, then rechecks the selected
+entry, raw/payload fingerprints, mount, durability and registration/lease
+before unlink. A concurrent change to a different file does not invalidate
+verification; a change to the selected file fails closed and is retried by
+the existing queue. No lock, manifest format, database or Redis migration is
+required. Parallel codec work uses temporary source/payload copies in addition
+to the existing bounded staging and may increase transient disk/memory usage.
+
 `GET /api/compression/audit?after_id=0&limit=16` (API key, up to 32 registered
 images per call) returns per-file states, raw/compressed logical byte sizes and
 a next cursor. It does not requeue, re-encode, repair or delete media. It verifies

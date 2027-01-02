@@ -1,7 +1,8 @@
 """V10 transparent per-version image storage; no database writes or remote calls.
 
 Callers must pass a registered version directory/file path and enforce access.
-Linux flock coordinates readers and compressors of a version. No automatic
+Linux flock coordinates short version snapshots and manifest commits; codec
+work uses private snapshots outside the exclusive lock. No automatic
 compression is wired into V9. Original deletion requires explicit opt-in.
 """
 from __future__ import annotations
@@ -195,13 +196,10 @@ class TransparentStorage:
             raise ValueError('Invalid compressed file registration')
         return stored
 
-    def _entry_read(self,asset,version,entry):
-        stored=self._entry_shape(asset,version,entry)
-        if digest(stored.read_bytes())!=entry['stored_hash']:
-            raise ValueError('Compressed file checksum mismatch')
+    def _decode_entry(self, asset, source, entry):
         with tempfile.TemporaryDirectory(prefix='pixiv-jxl-read-') as scratch:
             destination = Path(scratch) / ('decoded' + Path(asset.file_path).suffix.lower())
-            self.codec.decode(stored, destination)
+            self.codec.decode(source, destination)
             if destination.stat().st_size > MAX_IMAGE_BYTES * 4:
                 raise ValueError('Decoded file exceeds read limit')
             decoded = destination.read_bytes()
@@ -211,6 +209,12 @@ class TransparentStorage:
         if entry['codec'] == 'jxl_png':
             return png_metadata.restore(decoded, entry['png'])
         raise ValueError('Unknown storage codec')
+
+    def _entry_read(self,asset,version,entry):
+        stored=self._entry_shape(asset,version,entry)
+        if digest(stored.read_bytes())!=entry['stored_hash']:
+            raise ValueError('Compressed file checksum mismatch')
+        return self._decode_entry(asset,stored,entry)
 
     def read(self, asset: Asset) -> bytes:
         version, raw = self._paths(asset)
@@ -411,62 +415,175 @@ class TransparentStorage:
         self._write_manifest(version,manifest)
         return reason
 
-    def _reclaim_locked(self,asset,version,raw,manifest,entry,before_unlink=None):
-        # Validate *the raw bytes registered in MySQL* and the actual persisted
-        # payload. With PNG, compare original native samples and every metadata
-        # chunk to the persisted sidecar; a self-consistent sidecar isn't enough.
-        stored=self._entry_shape(asset,version,entry)
-        if not raw.exists():
-            self._entry_read(asset,version,entry)
-            return 'already_reclaimed'
-        parent_fd=os.open(raw.parent,os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW)
-        raw_fd=None
-        try:
-            raw_fd=os.open(raw.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent_fd)
-            st=os.fstat(raw_fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size!=asset.original_size:
-                raise ValueError('Unsafe original file')
-            with os.fdopen(os.dup(raw_fd),'rb') as handle:
-                original=handle.read(asset.original_size+1)
-            self._check_original(asset,original)
-            if entry['codec']=='jxl_png' and png_metadata.extract(original)!=entry['png']:
-                raise ValueError('Persisted PNG metadata/pixels differ from original')
-            if not entry.get('entry_hash'):
-                entry['entry_hash']=entry_digest(entry)
-                self._write_manifest(version,manifest)
-            # Re-open and check the committed on-disk manifest, not just RAM.
-            committed=self._manifest(version)['files'].get(asset.file_path)
-            if committed!=entry:raise ValueError('Manifest changed before reclaim')
-            stored_fp=sync_file(stored)
-            manifest_fp=sync_file(version/MANIFEST)
-            sync_dir(stored.parent)
-            if stored.parent!=version:sync_dir(version)
-            self._entry_read(asset,version,committed)
-            if self._manifest(version)['files'].get(asset.file_path)!=committed:
-                raise ValueError('Manifest changed after fsync')
-            if before_unlink:before_unlink()
-            self._check_mount()
-            # The last check is after lease/registration verification. An fd
-            # pins the original parent even if an external mount is detached.
-            if (fingerprint(os.stat(raw.name,dir_fd=parent_fd,follow_symlinks=False))!=fingerprint(st)
-                    or fingerprint(stored.stat(follow_symlinks=False))!=stored_fp
-                    or fingerprint((version/MANIFEST).stat(follow_symlinks=False))!=manifest_fp):
-                raise ValueError('Storage changed before reclaim')
-            os.unlink(raw.name,dir_fd=parent_fd)
-            os.fsync(parent_fd)
-            return 'reclaimed'
-        finally:
-            if raw_fd is not None:os.close(raw_fd)
-            os.close(parent_fd)
+    @staticmethod
+    def _snapshot_bytes(path, size):
+        """Snapshot a bounded regular file, fingerprinting the very bytes read."""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size != size or not 0 < size <= MAX_IMAGE_BYTES:
+                raise ValueError('Unsafe snapshot file')
+            data = handle.read(size + 1)
+            fp = fingerprint(st)
+            if len(data) != size or fingerprint(os.fstat(handle.fileno())) != fp:
+                raise ValueError('File changed during snapshot')
+        return data, fp
 
-    def reclaim(self,asset: Asset,*,before_unlink=None):
-        if not asset.eligible:return 'ineligible'
-        version,raw=self._paths(asset)
+    @staticmethod
+    def _path_fp(path):
+        return fingerprint(path.stat(follow_symlinks=False))
+
+    def _check_version(self, asset, version, raw, identity):
+        if self._paths(asset) != (version, raw) or self._path_fp(version)[:2] != identity:
+            raise ValueError('Version directory changed during codec operation')
+
+    def _verify_committed(self, asset, *, reclaim=False, before_unlink=None):
+        """Verify a private copy of the persisted payload without the version lock.
+
+        On commit compare the selected entry and both file identities against
+        the snapshot. Unrelated manifest entries may change concurrently.
+        The latest committed manifest is sealed/fsynced under the short write
+        lock; only then may the service's registration/lease guard permit unlink.
+        """
+        version, raw = self._paths(asset)
+        with self._locked(version, shared=True):
+            identity = self._path_fp(version)[:2]
+            manifest = self._manifest(version)
+            entry = manifest['files'].get(asset.file_path)
+            if entry is None:
+                return 'not_compressed'
+            stored = self._entry_shape(asset, version, entry)
+            compressed, stored_fp = self._snapshot_bytes(stored, entry['stored_size'])
+            try:
+                original, raw_fp = self._snapshot_bytes(raw, asset.original_size)
+            except FileNotFoundError:
+                original, raw_fp = None, None
+
+        if digest(compressed) != entry['stored_hash']:
+            raise ValueError('Compressed file checksum mismatch')
+        if original is not None:
+            self._check_original(asset, original)
+            if entry['codec'] == 'jxl_png' and png_metadata.extract(original) != entry['png']:
+                raise ValueError('Persisted PNG metadata/pixels differ from original')
+        # The decoder sees exactly the bytes captured from the committed
+        # payload, even if a concurrent repair replaces its physical path.
+        with tempfile.TemporaryDirectory(prefix='pixiv-jxl-verify-') as scratch:
+            source = Path(scratch) / 'snapshot.jxl'
+            source.write_bytes(compressed)
+            self._decode_entry(asset, source, entry)
+
         with self._locked(version):
-            manifest=self._manifest(version)
-            entry=manifest['files'].get(asset.file_path)
-            if entry is None:return 'not_compressed'
-            return self._reclaim_locked(asset,version,raw,manifest,entry,before_unlink)
+            self._check_version(asset, version, raw, identity)
+            manifest = self._manifest(version)
+            if manifest['files'].get(asset.file_path) != entry:
+                raise ValueError('Manifest entry changed during verification')
+            if self._entry_shape(asset, version, entry) != stored or self._path_fp(stored) != stored_fp:
+                raise ValueError('Compressed file changed during verification')
+            # Another worker may have safely reclaimed the same file already.
+            try:
+                current_raw_fp = self._path_fp(raw)
+            except FileNotFoundError:
+                return 'already_reclaimed' if reclaim else 'already_compressed'
+            if raw_fp is None or current_raw_fp != raw_fp:
+                raise ValueError('Original file changed during verification')
+            if not entry.get('entry_hash'):
+                entry['entry_hash'] = entry_digest(entry)
+                manifest['files'][asset.file_path] = entry
+                self._write_manifest(version, manifest)
+            if not reclaim:
+                return 'already_compressed'
+
+            # Keep the last durability and deletion checks in the exclusive
+            # section. A pinned directory prevents unlinking a replacement
+            # path if the mount or parent directory changes.
+            parent_fd = os.open(raw.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            raw_fd = None
+            try:
+                raw_fd = os.open(raw.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                if fingerprint(os.fstat(raw_fd)) != raw_fp:
+                    raise ValueError('Original file changed before reclaim')
+                committed = self._manifest(version)['files'].get(asset.file_path)
+                if committed != entry:
+                    raise ValueError('Manifest changed before reclaim')
+                if sync_file(stored) != stored_fp:
+                    raise ValueError('Compressed file changed before reclaim')
+                manifest_fp = sync_file(version / MANIFEST)
+                sync_dir(stored.parent)
+                if stored.parent != version:
+                    sync_dir(version)
+                if self._manifest(version)['files'].get(asset.file_path) != committed:
+                    raise ValueError('Manifest changed after fsync')
+                if before_unlink:
+                    before_unlink()
+                self._check_version(asset, version, raw, identity)
+                if (fingerprint(os.stat(raw.name, dir_fd=parent_fd, follow_symlinks=False)) != raw_fp
+                        or self._path_fp(stored) != stored_fp
+                        or self._path_fp(version / MANIFEST) != manifest_fp
+                        or fingerprint(os.fstat(parent_fd))[:2] != self._path_fp(raw.parent)[:2]):
+                    raise ValueError('Storage changed before reclaim')
+                os.unlink(raw.name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+                return 'reclaimed'
+            finally:
+                if raw_fd is not None:
+                    os.close(raw_fd)
+                os.close(parent_fd)
+
+    def reclaim(self, asset: Asset, *, before_unlink=None):
+        if not asset.eligible:
+            return 'ineligible'
+        return self._verify_committed(asset, reclaim=True, before_unlink=before_unlink)
+
+    def _prepare_candidate(self, asset, original, min_saving):
+        """Encode and validate from immutable private input, never live raw paths."""
+        suffix = Path(asset.file_path).suffix.lower()
+        png = suffix == '.png'
+        try:
+            if png:
+                metadata = png_metadata.extract(original)
+            else:
+                with Image.open(io.BytesIO(original)) as im:
+                    if im.format != 'JPEG' or not 0 < im.width * im.height <= png_metadata.MAX_PIXELS or getattr(im, 'n_frames', 1) != 1:
+                        raise ValueError('Unsupported JPEG')
+                metadata = None
+        except (ValueError, OSError, Image.DecompressionBombError):
+            return ('unsupported_png' if png else 'unsupported_image'), None, None
+
+        with tempfile.TemporaryDirectory(prefix='.jxl-', dir=asset.version_dir) as scratch:
+            source = Path(scratch) / ('source' + suffix)
+            source.write_bytes(original)
+            candidate = Path(scratch) / 'candidate.jxl'
+            restored = Path(scratch) / ('restored' + suffix)
+            self.codec.encode(source, candidate, png=png, effort=7 if png else 3)
+            if not 0 < candidate.stat().st_size <= MAX_IMAGE_BYTES:
+                return 'insufficient_saving', None, None
+            compressed = candidate.read_bytes()
+            self.codec.decode(candidate, restored)
+            if restored.stat().st_size > MAX_IMAGE_BYTES * 4:
+                return 'unsupported_image', None, None
+            decoded = restored.read_bytes()
+            if png:
+                png_metadata.restore(decoded, metadata)
+            else:
+                self._check_original(asset, decoded)
+            entry = {'stored_path': asset.file_path + '.jxl',
+                     'codec': 'jxl_png' if png else 'jxl_jpeg',
+                     'stored_hash': digest(compressed), 'stored_size': len(compressed),
+                     'original_hash': asset.original_hash.lower(), 'original_size': asset.original_size}
+            if metadata is not None:
+                entry['png'] = metadata
+            entry['entry_hash'] = entry_digest(entry)
+            overhead = len(json.dumps({asset.file_path: entry}, ensure_ascii=False).encode())
+            if len(compressed) + overhead > asset.original_size * (1-min_saving):
+                return 'insufficient_saving', None, None
+            return 'compressed', entry, compressed
+
+    def _existing_result(self, asset, remove_original):
+        result = self._verify_committed(asset, reclaim=remove_original)
+        if result == 'not_compressed':
+            # A concurrent repair retired the entry. Retry from the queue.
+            raise ValueError('Manifest entry changed before verification')
+        return 'already_compressed'
 
     def compress(self, asset: Asset, *, remove_original=False, min_saving=0.05) -> str:
         if not asset.eligible:
@@ -474,77 +591,52 @@ class TransparentStorage:
         if not 0 <= min_saving < 1:
             raise ValueError('Invalid minimum saving')
         version, raw = self._paths(asset)
-        with self._locked(version):
+        # Snapshot under a shared lock (other pages can read concurrently).
+        with self._locked(version, shared=True):
+            identity = self._path_fp(version)[:2]
             manifest = self._manifest(version)
-            previous = manifest['files'].get(asset.file_path)
-            if previous is not None:
-                self._entry_read(asset, version, previous)
-                if raw.exists():
-                    original=raw.read_bytes()
-                    self._check_original(asset,original)
-                    if previous['codec']=='jxl_png' and png_metadata.extract(original)!=previous['png']:
-                        raise ValueError('Persisted PNG metadata differs from original')
-                    if not previous.get('entry_hash'):
-                        previous['entry_hash']=entry_digest(previous)
-                        self._write_manifest(version,manifest)
-                if remove_original:self._reclaim_locked(asset,version,raw,manifest,previous)
-                return 'already_compressed'
-            if not raw.is_file():
-                raise ValueError('Registered original missing')
-            original = raw.read_bytes()
-            self._check_original(asset, original)
-            png = raw.suffix.lower() == '.png'
-            skip=manifest.get('skips',{}).get(asset.file_path)
-            if isinstance(skip,dict) and skip.get('reason') in ('unsupported_png','unsupported_image','insufficient_saving') and skip==self._skip_record(asset,skip['reason'],min_saving):
-                return skip['reason']
-            try:
-                if png:
-                    metadata=png_metadata.extract(original)
-                else:
-                    with Image.open(io.BytesIO(original)) as im:
-                        if im.format!='JPEG' or not 0<im.width*im.height<=png_metadata.MAX_PIXELS or getattr(im,'n_frames',1)!=1:
-                            raise ValueError('Unsupported JPEG')
-                    metadata=None
-            except (ValueError,OSError,Image.DecompressionBombError):
-                return self._record_skip(asset,version,manifest,'unsupported_png' if png else 'unsupported_image',min_saving)
-            stored = raw.with_name(raw.name + '.jxl')
-            if stored.is_symlink():
-                raise ValueError('Unsafe compressed path')
-            # An unregistered candidate could be left by a crash before the
-            # manifest commit. It may be replaced ONLY after validating raw.
-            with tempfile.TemporaryDirectory(prefix='.jxl-', dir=version) as scratch:
-                candidate = Path(scratch) / 'candidate.jxl'
-                restored = Path(scratch) / ('restored' + raw.suffix.lower())
-                self.codec.encode(raw, candidate, png=png, effort=7 if png else 3)
-                if not 0 < candidate.stat().st_size <= MAX_IMAGE_BYTES:
-                    return self._record_skip(asset,version,manifest,'insufficient_saving',min_saving)
-                compressed = candidate.read_bytes()
-                self.codec.decode(candidate, restored)
-                if restored.stat().st_size > MAX_IMAGE_BYTES * 4:
-                    return self._record_skip(asset,version,manifest,'unsupported_image',min_saving)
-                decoded = restored.read_bytes()
-                if png:
-                    png_metadata.restore(decoded, metadata)
-                else:
-                    self._check_original(asset, decoded)
-                entry = {'stored_path': asset.file_path + '.jxl',
-                         'codec': 'jxl_png' if png else 'jxl_jpeg',
-                         'stored_hash': digest(compressed), 'stored_size': len(compressed),
-                         'original_hash': asset.original_hash.lower(), 'original_size': asset.original_size}
-                if metadata is not None:
-                    entry['png'] = metadata
-                entry['entry_hash']=entry_digest(entry)
-                overhead = len(json.dumps({asset.file_path: entry}, ensure_ascii=False).encode())
-                if len(compressed) + overhead > asset.original_size*(1-min_saving):
-                    return self._record_skip(asset,version,manifest,'insufficient_saving',min_saving)
-                # Flush payload, then publish manifest, then optionally delete raw.
-                # All three occur under the version lock; interrupted publish is
-                # recoverable from the still-present original or committed entry.
-                self._check_mount()
+            existing = manifest['files'].get(asset.file_path) is not None
+            if not existing:
+                original, raw_fp = self._snapshot_bytes(raw, asset.original_size)
+                skip = manifest.get('skips', {}).get(asset.file_path)
+        if existing:
+            return self._existing_result(asset, remove_original)
+
+        self._check_original(asset, original)
+        if isinstance(skip, dict) and skip.get('reason') in ('unsupported_png', 'unsupported_image', 'insufficient_saving') and skip == self._skip_record(asset, skip['reason'], min_saving):
+            return skip['reason']
+        result, entry, compressed = self._prepare_candidate(asset, original, min_saving)
+
+        # Reload the *latest* manifest under the exclusive lock. Never overwrite
+        # other pages' concurrent commits nor a winner for this same page.
+        with self._locked(version):
+            self._check_version(asset, version, raw, identity)
+            manifest = self._manifest(version)
+            existing = manifest['files'].get(asset.file_path) is not None
+            if not existing:
+                if self._path_fp(raw) != raw_fp:
+                    raise ValueError('Original file changed during compression')
+                if entry is None:
+                    return self._record_skip(asset, version, manifest, result, min_saving)
+                stored = raw.with_name(raw.name + '.jxl')
+                if stored.is_symlink():
+                    raise ValueError('Unsafe compressed path')
                 atomic_bytes(stored, compressed)
+                # Verify persisted bytes equal the already round-trip-verified
+                # candidate before publishing the manifest. No codec under lock.
+                persisted, stored_fp = self._snapshot_bytes(stored, entry['stored_size'])
+                if digest(persisted) != entry['stored_hash']:
+                    raise ValueError('Persisted candidate checksum mismatch')
+                if self._path_fp(raw) != raw_fp or self._path_fp(stored) != stored_fp:
+                    raise ValueError('Storage changed before manifest publication')
                 manifest['files'][asset.file_path] = entry
-                manifest.get('skips',{}).pop(asset.file_path,None)
-                self._write_manifest(version,manifest)
-                self._entry_read(asset, version, entry)
-                if remove_original:self._reclaim_locked(asset,version,raw,manifest,entry)
-            return 'compressed'
+                manifest.get('skips', {}).pop(asset.file_path, None)
+                self._write_manifest(version, manifest)
+                if self._manifest(version)['files'].get(asset.file_path) != entry:
+                    raise ValueError('Committed manifest differs from candidate')
+        if existing:
+            return self._existing_result(asset, remove_original)
+        if remove_original:
+            if self.reclaim(asset) == 'not_compressed':
+                raise ValueError('Manifest entry changed before reclaim')
+        return 'compressed'
