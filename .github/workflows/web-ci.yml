@@ -1,9 +1,9 @@
 name: web-ci
 on:
   push:
-    branches: [pixiv-cache-web, codex/mobile-app-layout, codex/web-queue-first-stats]
+    branches: [pixiv-cache-web, codex/mobile-app-layout, codex/web-queue-first-stats, codex/v10-web-refactor]
   pull_request:
-    branches: [pixiv-cache-web, codex/mobile-app-layout, codex/web-queue-first-stats]
+    branches: [pixiv-cache-web, codex/mobile-app-layout, codex/web-queue-first-stats, codex/v10-web-refactor]
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,3 +15,9 @@ jobs:
       - run: npm install --no-audit --no-fund
       - run: npm test
       - run: npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: python tests/browser_smoke.py

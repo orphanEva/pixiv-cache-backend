@@ -26,7 +26,7 @@ onMounted(()=>{
   },{rootMargin:props.unloadOffscreen?'600px':'120px'})
   observer.observe(root.value)
 })
-watch(()=>props.file,()=>{retainedHeight.value=0;load()})
+watch(()=>props.file?.download_url,()=>{retainedHeight.value=0;load()})
 onBeforeUnmount(()=>{observer?.disconnect();clear()})
 </script>
 <template>

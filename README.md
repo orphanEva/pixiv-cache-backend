@@ -1,57 +1,62 @@
-# Pixiv Cache Web · Amore Library
+# Amore Library · Pixiv Cache Web V10
 
-Standalone Vue 3 + Vite frontend, served by Nginx. The backend is on `codex/mcp-server` of the same repository. This branch contains no Python services, workers, database schema, or Redis container. Both checkouts are independently deployable.
+V10 前端开发分支。保留原来的 Vue / Vite 移动端布局、阅读主题与图片按需
+加载方式，HTTP 契约改为后端 `codex/v10-backend-refactor` 的 V10 API。
+**不能连接 V9 后端，也不要直接替换当前生产服务。**
 
-## Docker (Linux, same host as the backend)
+## 功能
 
-The backend should already be running and have the dashboard API endpoints. Check its actual bind address and port; the current backend Compose default is 127.0.0.1:18081. Upgrade the backend in its original project directory per its docs/DASHBOARD.md, keeping all data and Compose project identity. Do not create a second backend.
+- 资料库：小说、插画、漫画、动图；小说与漫画分别浏览独立作品/合集，
+  不混合分组，不查询数据库正文。保留作品及合集搜索、作者与精确标签筛选。
+  合集章节、作品详情、版本历史、旧版本小说正文和按需媒体读取均使用 Pixiv ID；
+  列表按后端 cursor 翻页，无虚假的总页数。
+- 作者：本地头像、简介、分类数量、来源及同步设置。独立打开作品/合集，
+  只读本地资料，开关仅修改本地订阅，不向 Pixiv 写收藏/关注。
+- 同步与队列：一键暂停/恢复，同步总队列、辅助账号数量及间接关注图片放行状态。
+  V10 未暴露逐任务日志和手动指定归档账号接口，不再展示旧控制。
+- 失效资源：远端复查、本地修复分开，一键分批再入队；遇到暂停、繁忙、
+  队列满或错误时停止，不自动恢复同步。保留当前页面的已返回断点供继续。
+- 压缩管理：独立暂停/恢复，挂起失败重试及手动有界只读审计。
+- 资源统计：概览、登记文件逻辑大小分别按需读取；冷缓存 503 根据
+  Retry-After 重试，不宣称登记大小为物理占用，也不会登录时强制刷新统计。
 
-In this frontend directory:
+移除同步来源、作者关系、AI、旧归档列表/任务/媒体任务、运行日志及旧版
+归档提交入口。旧功能无 V10 接口，不伪造兼容逻辑。标签可由作品标签进入，
+暂未单独设置标签索引页。历史前端仍由原分支保留。
+
+## 安全和读取边界
+
+API Key 由用户登录输入，仅保存在当前页面 JS 内存。所有业务请求走同源
+`/api/` 或 `/media/`，不将 key 放在 URL、本地存储或打包环境变量；
+退出、页面切换分别停止后续操作和释放媒体对象 URL。Nginx 代理请求头、
+Range 及二进制响应，不把文件系统映射到 Web 根目录。后端按文件独立解码，
+无需 WebSocket 或浏览器重压缩。封面最多 8 MiB、单图 32 MiB、视频 128 MiB、
+小说正文 32 MiB；超过限制显示错误，不无限制占用浏览器内存。视频目前仍
+采用受限 Blob 加载，未实现浏览器 Range 播放适配；后端 Range 支持保留。
+
+## 开发与验证
+
 ```sh
-cp .env.example .env
-# Edit WEB_BIND_ADDRESS to the host's EasyTier IP for remote access.
-docker compose config --quiet
-docker compose up -d --build web
-docker compose logs --tail 100 web
+npm install
+npm test
+npm run build
 ```
-The default local URL is http://127.0.0.1:18082/ (also /dashboard redirects to /). The frontend uses host networking so it can proxy the host's loopback backend. PIXIV_BACKEND_URL must be a reachable HTTP(S) origin without a path or trailing slash. Set WEB_BIND_ADDRESS to a specific local VPN/LAN IP to allow that network only. Avoid exposing this service to the public Internet; use a trusted private network or HTTPS reverse proxy. If binding to 0.0.0.0, ensure host firewall restriction; for health check use a specific bind IP instead.
 
-The login asks for the backend API_KEY, stored only in browser memory and sent to the same-origin proxy. Never store it in the frontend .env or build args. No MySQL/Redis credentials are required here. /healthz checks Nginx only, not the backend.
+可选 Chromium 真实浏览器模拟契约 smoke（无需启动后端或访问实际归档）：
 
-For subsequent UI updates:
 ```sh
-git pull --ff-only
-docker compose up -d --build web
+python -m pip install playwright
+python -m playwright install chromium
+python tests/browser_smoke.py
 ```
-Backend changes require rebuilding only the backend service in the other checkout. No backend restart is needed for a UI-only update.
 
-## Local development (optional)
+使用系统 Chromium 可指定 `CHROMIUM=/path/to/chromium`。
+测试使用虚构元数据、纯色占位图片和本地静态服务，无生产请求。
+真实后端、归档挂载及手机远程联调仍需另行验收。
 
-Node 22, npm install, npm run dev, then http://127.0.0.1:5173. Set PIXIV_BACKEND_URL in local .env to override Vite's proxy. npm run build produces dist/. A committed package-lock.json is not yet available; the first successful dependency installation should generate and commit it.
+## 部署准备（不要现在启动生产）
 
-## Features
-
-Library search, works/authors/series, source controls, sync and archive queue center, media jobs, logs, and manual/automatic AI request staging. Queue history is limited by backend Redis TTL; sync lists are cursor-based, not complete global snapshots. Actual LLM/Drama3 execution and audio playback remain a future phase. No UI monitoring action changes the existing Pixiv rate limiter.
-
-## Unified library browser
-
-Update backend first (new GET /api/library/browse and /api/library/series/{type}/{id}/chapters). Native series are grouped before pagination; standalone works remain separate, no custom collections or progress tracking. Old management pages stay in the same navigation. Image and video requests use the existing authenticated /media/ endpoint through Nginx; no secrets in URLs. Cover previews lazily fetch existing local image files (up to 8 MiB; placeholders otherwise). Full images up to 32 MiB, existing Ugoira MP4/WebM previews up to 128 MiB fetched into memory, no streaming for large video or on-demand conversion yet. Novel text is rendered as plain text; no remote markup. AI actions are still staging only. No extra database migration or middleware. Existing app-level API key remains required.
-
-## Mobile layout
-
-At widths of 760px and below, the same web frontend uses four bottom navigation entries, a More menu, collapsible filters, two-column covers, focused reading controls and labeled management cards. Desktop layout and existing API behavior are retained. This is a responsive mobile web UI, not a native Android/iOS package. No backend migration or deployment change is required.
-
-### Queue-first login and resource statistics
-
-This branch preserves the mobile layout. Deploy the corresponding backend branch
-`codex/library-stats-snapshot` first (the new web login uses `/api/auth/check`).
-After login, the archive queue opens by default with 20 items per page. Resource
-statistics are opened from the separate navigation item; a background refresh
-keeps any previous snapshot visible, and failures do not sign the user out.
-
-### 小说正文阅读
-
-阅读器支持 Pixiv 正文的章节、分页标记、页内跳转、外链、注音、粗体、斜体、
-强调标记与内嵌插图。插图仅从该作品当前版本已注册的本地文件加载，支持按需加载、
-离屏释放和点击放大；未归档或不可用时显示占位信息。旧小说可使用“刷新归档”
-或后端的分批补全工具；纯文本和未知标记仍可正常阅读。
+配置文件只使用 `.env.example` 中的 WEB_BIND_ADDRESS、WEB_PORT、
+PIXIV_BACKEND_URL；后端地址必须指向经过验收的 V10 环境。生产地址、密码
+与 API key 不写入仓库。原 Docker/Compose 保留，确认后端、Redis、MySQL
+切换计划之前，仅可构建镜像，不启动或替换旧容器。
