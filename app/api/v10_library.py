@@ -1,8 +1,12 @@
 """V10 local library router factory. Not mounted in the legacy V9 app."""
 from typing import Literal
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from subprocess import SubprocessError
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, Request
 from app.core.security import authorized
+from app.core.errors import ArchiveStorageError
 from app.services.v10_library import LibraryService, MediaDenied
+from app.services.v10_media import MediaBusy
+from app.api.v10_media import media_response
 
 Kind = Literal['novel','illust','manga','ugoira']
 Namespace = Literal['novel','illust']
@@ -91,14 +95,16 @@ def make_library_router(service: LibraryService, api_key: str):
         try: content=await service.novel_body(pixiv_id,version_no=version)
         except MediaDenied as exc:raise HTTPException(403,str(exc)) from exc
         except FileNotFoundError as exc:raise HTTPException(404,'Novel body not found') from exc
-        except (OSError,ValueError) as exc:raise HTTPException(503,'Novel body cannot be read') from exc
+        except (OSError,ValueError,SubprocessError,ArchiveStorageError) as exc:raise HTTPException(503,'Novel body cannot be read') from exc
         return Response(content,media_type='text/plain',headers={'Cache-Control':'private, no-store'})
 
     @router.get('/media/{kind}/{pixiv_id}/versions/{version_no}/{file_id}')
-    async def media(kind:Namespace,pixiv_id:str,version_no:int,file_id:int):
-        try: data,mime=await service.media(kind,pixiv_id,version_no,file_id)
+    @router.head('/media/{kind}/{pixiv_id}/versions/{version_no}/{file_id}')
+    async def media(request:Request,kind:Namespace,pixiv_id:str,version_no:int,file_id:int):
+        try: prepared=await service.open_media(kind,pixiv_id,version_no,file_id)
+        except MediaBusy as exc:raise HTTPException(503,str(exc),headers={'Retry-After':'2'}) from exc
         except MediaDenied as exc:raise HTTPException(403,str(exc)) from exc
         except FileNotFoundError as exc:raise HTTPException(404,'Media not found') from exc
-        except (OSError,ValueError) as exc:raise HTTPException(503,'Media cannot be read') from exc
-        return Response(data,media_type=mime,headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+        except (OSError,ValueError,SubprocessError,ArchiveStorageError) as exc:raise HTTPException(503,'Media cannot be read') from exc
+        return media_response(prepared,request)
     return router

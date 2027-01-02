@@ -208,7 +208,8 @@ browsing. There is no combined "all" listing or grouping parameter.
 The new contract is intentionally not the V9 frontend contract. Frontend
 adaptation and real MySQL EXPLAIN/latency tests are required before cutover.
 Text substring searches may scan many rows; no new full-text index or DDL.
-Large media streaming (including range requests) remains a separate gate.
+Large media streaming is implemented in checkpoint 14 below; browser and
+production integration remain release gates.
 
 ## Incremental work discovery (checkpoint 12)
 
@@ -314,3 +315,42 @@ resources lacking a known author remain inspectable but not dispatched.
 No alternate account permission inference; negative lookup stays in primary
 scope, local failure remains local. No archive backup is created. Production
 tests and explicit operational reconciliation remain release gates.
+
+
+## Registered media streaming (checkpoint 14)
+
+The existing authenticated `/media/{kind}/{pixiv_id}/versions/{version_no}/{file_id}`
+endpoint supports GET and HEAD. GET accepts a single byte range (closed,
+open-ended, or suffix); valid ranges return 206, invalid/multiple or
+unsatisfiable ranges return 416 with Content-Range. HEAD returns the full
+representation length and no body; Range is ignored for HEAD. If-Range
+falls back to full GET because this endpoint exposes no HTTP validators.
+Responses are private/no-store and advertise Accept-Ranges: bytes. A
+reconstructed PNG uses its actual served length, not its original DB size.
+
+Raw media uses a pinned, read-only regular-file descriptor and 256 KiB
+chunks; neither the entire file nor Ugoira ZIP/MP4 is cached in RAM. First
+access to a known-hash inode verifies its entire original SHA256 sequentially
+under the shared version lock without loading the entire file. A bounded
+4096-entry, five-minute fingerprint cache accelerates subsequent seeks.
+The lock is released before sending; atomic original reclamation can
+unlink the path while the already-open immutable inode finishes streaming.
+In-place changes invalidate the stream. Hashless legacy raw files retain
+size-only validation. Compressed-only eligible images reuse the verified
+decode cache; raw cover files remain uncompressed. No WebSocket or
+per-view extraction directory is needed (codec-private temporary files
+are still used during reconstruction).
+
+Per API process: eight admitted transfers, four concurrent decode loaders,
+16 distinct pending decode keys, 512 MiB decoded-cache byte budget and
+five-minute lazy TTL; decoded responses over 128 MiB are rejected. Limits
+do not represent a total process RSS ceiling (decoder subprocesses, Pillow
+and response buffers use additional memory). Saturation returns 503 with
+Retry-After rather than queuing unlimited requests. Registration/access is
+checked before sending, and again every 4 MiB or two seconds while actively
+streaming, with the archive mount checked per chunk. Midstream revocation
+or disk failure aborts the response; already transmitted bytes cannot be
+retracted. No multi-range response, no changes to DDL, hash semantics,
+Pixiv sync, Redis or production archive. The browser must send the existing
+API key for every media request; native video playback through the frontend
+proxy and real-codec/live storage latency are not yet verified.

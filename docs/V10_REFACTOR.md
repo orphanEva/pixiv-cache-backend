@@ -107,3 +107,17 @@ reconciliation. Non-work/other-account/unknown-owner ledger rows remain
 inspectable. No new DDL, production rollout or archive backup.
 
 Checkpoint 13 selected V10 + legacy adapter regression: 153 passed, 1 real-codec test skipped; simulated remote transport, isolated SQLite and fake Redis.
+
+
+### Checkpoint 14: bounded registered media streaming
+
+Raw registered files are verified sequentially and streamed in bounded
+chunks from pinned descriptors; raw bytes are excluded from the decoded
+LRU. HTTP GET/HEAD and single byte ranges enable seeking without a
+whole-file buffer; compressed-only images retain verified decoding and
+use actual reconstructed lengths. Bounded admission and distinct decode
+queue keys, repeated access/registration checks, mount fencing and handle
+cleanup protect the read path. No WebSocket, schema or production changes.
+Frontend proxy, real codec and live playback remain deployment gates.
+
+Checkpoint 14 selected V10 + legacy adapter regression: 166 passed, 1 real-codec test skipped; final streaming test module: 15 passed (including two additional cases for PNG ranges and response cleanup). Isolated SQLite and fake Redis, no production requests.

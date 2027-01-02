@@ -15,17 +15,19 @@ from sqlalchemy import select, func
 from app.storage.v10_avatar import AvatarStorage
 from app.queues.v10_archive_dispatch import positive_id
 from app.storage.transparent_storage import Asset, TransparentStorage
+from app.storage.v10_stream import RawMediaReader
+from app.services.v10_media import MediaBusy, PreparedMedia, blocking
 
 
 class MediaDenied(PermissionError): pass
 
 
 class DecodedCache:
-    def __init__(self,max_bytes=512*1024**2,ttl=300,concurrency=4):
-        if max_bytes<0 or ttl<=0 or concurrency<=0:raise ValueError('Invalid decode limits')
+    def __init__(self,max_bytes=512*1024**2,ttl=300,concurrency=4,max_pending=16):
+        if max_bytes<0 or ttl<=0 or concurrency<=0 or max_pending<=0:raise ValueError('Invalid decode limits')
         self.max_bytes=max_bytes;self.ttl=ttl;self.entries=OrderedDict();self.bytes=0
         self.slots=asyncio.Semaphore(concurrency)
-        self.inflight={}
+        self.inflight={};self.max_pending=max_pending
 
     def _get(self,key):
         now=time.monotonic()
@@ -51,10 +53,12 @@ class DecodedCache:
         if existing is not None:return existing
         task=self.inflight.get(key)
         if task is None:
+            if len(self.inflight)>=self.max_pending:raise MediaBusy("Decode queue is full")
             async def run():
                 try:
                     async with self.slots:
                         data=await asyncio.to_thread(loader)
+                        if len(data)>128*1024**2:raise ValueError("Decoded media exceeds limit")
                         self._put(key,data)
                         return data
                 finally:
@@ -69,6 +73,8 @@ class LibraryService:
     def __init__(self,session_factory,storage:TransparentStorage,cache:DecodedCache):
         self.session_factory=session_factory;self.storage=storage;self.cache=cache
         self.statistics=LibraryStatsService(session_factory)
+        self.raw_reader=RawMediaReader(storage)
+        self.media_slots=asyncio.Semaphore(8)
 
     @staticmethod
     def _summary(work,name):
@@ -154,15 +160,16 @@ class LibraryService:
             if not cache_read_allowed(row[0].status):raise MediaDenied('Resource is not currently accessible')
             return [dict(version=v.version_num,title=v.title,caption=v.caption,archived_at=v.archived_at,version_token=v.version_token) for v in await repo.history(kind,pixiv_id,**filters)]
 
-    async def media(self,kind,pixiv_id,version_no,file_id):
+    @staticmethod
+    def _registration_key(v,f):
+        return (v.id,f.id,v.storage_path,f.file_path,f.file_hash,f.file_size,f.file_type,f.page_index)
+
+    async def _resolve_media(self,kind,pixiv_id,version_no,file_id):
         async with self.session_factory() as s:
             row=await LibraryRepository(s).registered_media(kind,pixiv_id,version_no,file_id)
             if row is None:raise FileNotFoundError('No such registered media')
             w,v,f=row
             if not cache_read_allowed(w.status):raise MediaDenied('Resource is not currently accessible')
-            # Bound this byte-buffer path. Large media needs streaming adapter;
-            # never load huge Ugoira archives into the decode/cache pool.
-            if f.file_size>32*1024**2:raise ValueError('Use streaming media path')
             path=Path(v.storage_path)
             historical_type=path.relative_to(self.storage.root).parts[0]
             image_count=0
@@ -170,15 +177,44 @@ class LibraryService:
                 image_count=await s.scalar(select(func.count()).select_from(WorkVersionFile).where(
                     WorkVersionFile.version_id==v.id,WorkVersionFile.file_type=='image'))
             asset=Asset(path,f.file_path,f.file_hash,f.file_size,historical_type,f.file_type,f.page_index,image_count)
-            key=(v.id,f.id,f.file_hash,f.file_size)
+            key=self._registration_key(v,f)
             mime=mimetypes.guess_type(f.file_path)[0] or 'application/octet-stream'
-        data=await self.cache.read(key,lambda:self.storage.read(asset))
-        # Access may have changed during codec execution; fail closed on revoke.
-        async with self.session_factory() as s:
-            row=await LibraryRepository(s).registered_media(kind,pixiv_id,version_no,file_id)
-            if row is None or not cache_read_allowed(row[0].status) or (row[1].id,row[2].id,row[2].file_hash,row[2].file_size)!=key:
-                raise MediaDenied('Resource access or registration changed')
-        return data,mime
+            if mime not in ('image/jpeg','image/png','image/gif','image/webp','image/avif',
+                            'video/mp4','video/webm','application/zip','application/json','text/plain'):
+                mime='application/octet-stream'
+        async def guard():
+            async with self.session_factory() as s:
+                row=await LibraryRepository(s).registered_media(kind,pixiv_id,version_no,file_id)
+                if row is None or not cache_read_allowed(row[0].status) or self._registration_key(row[1],row[2])!=key:
+                    raise MediaDenied('Resource access or registration changed')
+        return asset,key,mime,guard
+
+    async def open_media(self,kind,pixiv_id,version_no,file_id,*,buffered=False):
+        if self.media_slots.locked():raise MediaBusy('Media concurrency limit reached')
+        await self.media_slots.acquire()
+        raw=None
+        try:
+            asset,key,mime,guard=await self._resolve_media(kind,pixiv_id,version_no,file_id)
+            if buffered and asset.original_size>32*1024**2:
+                raise ValueError('Use streaming media path')
+            raw=await blocking(self.raw_reader.open,asset,cleanup=lambda handle:handle.close() if handle else None)
+            data=None
+            if raw is None:
+                data=await self.cache.read(key,lambda:self.storage.read(asset))
+            await guard()
+            await blocking(self.storage._check_mount)
+            return PreparedMedia(raw,data,mime,guard,self.storage._check_mount,self.media_slots.release)
+        except BaseException:
+            if raw is not None:raw.close()
+            self.media_slots.release()
+            raise
+
+    async def media(self,kind,pixiv_id,version_no,file_id):
+        prepared=await self.open_media(kind,pixiv_id,version_no,file_id,buffered=True)
+        try:
+            return b''.join([chunk async for chunk in prepared.chunks(0,prepared.size)]),prepared.mime
+        finally:
+            prepared.close()
 
     async def novel_body(self,pixiv_id,*,version_no=None):
         detail=await self.detail('novel',pixiv_id,version_no=version_no)
