@@ -25,6 +25,9 @@ from app.clients.access_policy import require_public_work
 from app.core.errors import (
     PixivAuthError,
     PixivAuthenticationUnavailableError,
+    PixivRemotePausedError,
+    PixivRequestGateUnavailableError,
+    PixivRateLimitedError,
     PixivAuthenticationError,
     PixivNotFoundError,
     PixivRemoteError,
@@ -129,10 +132,11 @@ class PixivPyClient(PixivClient):
                 response = _exception_response(exc)
                 if response is not None and response_is_challenge(response):
                     await self.rate_limiter.pause('challenge')
-                    raise PixivUnavailableError('Pixiv verification challenge; operator review required') from None
+                    logger.warning('pixiv_remote_challenge source=app_api')
+                    raise PixivRemotePausedError('Pixiv verification challenge; operator review required') from None
                 if response is not None and response_is_rate_limit(response):
                     await self.rate_limiter.penalize(response.headers.get('Retry-After'))
-                    raise PixivUnavailableError('Pixiv rate limit reached') from None
+                    raise PixivRateLimitedError('Pixiv rate limit reached') from None
                 raise
             if rate_limit_payload(to_dict(result)) or self._payload_status(result) == 429 or self._message_is_rate_limit(self._error_text(result)):
                 await self.rate_limiter.penalize()
@@ -151,16 +155,23 @@ class PixivPyClient(PixivClient):
             await self.rate_limiter.check_auth_cooldown()
             try:
                 result = await self._invoke_api(self.api.auth, refresh_token=self.refresh_token)
+                if rate_limit_payload(to_dict(result)) or self._payload_status(result) == 429 or self._message_is_rate_limit(self._error_text(result)):
+                    raise PixivRateLimitedError('Pixiv rate limit reached')
                 self._raise_for_pixiv_error(result)
                 if not getattr(self.api, 'user_id', None):
                     raise PixivAuthError('Pixiv authentication did not return an account identity')
+            except (PixivRemotePausedError, PixivRequestGateUnavailableError, PixivRateLimitedError):
+                # No successful admission (or a verification challenge), not
+                # a rejected credential. Do not manufacture an auth cooldown.
+                raise
             except Exception as exc:
                 response = _exception_response(exc)
                 status = getattr(response, 'status_code', None)
                 # Never log upstream exception text, headers, payload or credentials.
-                logger.warning('pixiv_authentication_failed', extra={
-                    'error_type': type(exc).__name__, 'http_status': status,
-                    'reason': 'transport' if _transport_failure(exc) else 'authentication',
+                reason = 'transport' if _transport_failure(exc) else 'authentication'
+                logger.warning('pixiv_authentication_failed type=%s http_status=%s reason=%s',
+                               type(exc).__name__, status, reason, extra={
+                    'error_type': type(exc).__name__, 'http_status': status, 'reason': reason,
                 })
                 await self.rate_limiter.mark_auth_failure()
                 self._next_auth_at = 0.0

@@ -11,7 +11,8 @@ import shutil
 import time
 import uuid
 
-from app.core.errors import ArchiveStorageError, PixivAuthError, PixivAuthenticationUnavailableError
+from app.core.errors import (ArchiveStorageError, PixivAuthError, PixivAuthenticationUnavailableError,
+                             PixivRemotePausedError, PixivRequestGateUnavailableError, PixivRateLimitedError, PixivUnavailableError)
 from app.core.redis_lock import RenewingRedisLock
 from app.core.v10_disk_policy import DiskAdmissionPolicy
 from app.core.v10_mount import ArchiveMount
@@ -83,6 +84,7 @@ class V10Runtime:
         self.public_tasks=PublicTaskQueue(redis) if pool and pool.slots else None
         self.producer_idle=False
         self.consumer_rotation=0
+        self.remote_control_lock=asyncio.Lock()
 
     async def initialize(self):
         # No calls to Pixiv or DDL. Fail before starting any worker.
@@ -115,13 +117,83 @@ class V10Runtime:
         if not self.initialized:raise RuntimeError('V10 runtime not initialized')
         self.mount.check()
 
+    @property
+    def primary_limiter(self):
+        return getattr(self.archive_worker.client,'rate_limiter',None)
+
+    async def remote_status(self):
+        limiter=self.primary_limiter
+        if limiter is None:
+            # Injected offline clients have no remote limiter.
+            return dict(state='ready',reason=None,cooldown_ms=0,
+                        account_cooldown_ms=0,shared_cooldown_ms=0)
+        try:return await limiter.status()
+        except PixivUnavailableError:
+            return dict(state='unavailable',reason='limiter_unavailable',cooldown_ms=0,
+                        account_cooldown_ms=0,shared_cooldown_ms=0)
+
+    async def remote_ready(self):
+        remote=await self.remote_status()
+        return remote['state'] not in ('manual_pause','unavailable') and not remote['shared_cooldown_ms']
+
+    async def auth_cooldown(self,client):
+        limiter=getattr(client,'rate_limiter',None)
+        if limiter is None:return None
+        try:return round(await limiter.auth_retry_after(),1)
+        except PixivUnavailableError:return None
+
+    async def auxiliary_auth_status(self):
+        pool=self.archive_worker.auxiliary
+        if not pool:return []
+        rows=[]
+        for slot in pool.slots:
+            redis_auth=await self.auth_cooldown(slot.archive.client)
+            rows.append({"account_id":slot.account_id,"role":"auxiliary",
+                         "auth_cooldown":round(max(redis_auth or 0,slot.retry_after-time.monotonic(),0),1)})
+        return rows
+
+    async def sync_state(self,remote=None,primary_auth=None):
+        remote=remote if remote is not None else await self.remote_status()
+        if not self.allow_sync:return 'disabled'
+        if remote['state']=='manual_pause':
+            return 'challenge_paused' if remote['reason']=='challenge' else 'remote_paused'
+        if remote['state']=='unavailable':return 'remote_unavailable'
+        if await self.control.paused():
+            reason=await self.control.reason()
+            return 'auth_failed' if reason in ('authentication_failed','account_mismatch') else 'user_paused'
+        if remote['shared_cooldown_ms']:return 'rate_limited'
+        if primary_auth is None:primary_auth=await self.auth_cooldown(self.archive_worker.client)
+        if primary_auth:return 'auth_cooldown'
+        return 'running'
+
     async def set_sync_paused(self,paused):
         if not self.initialized:raise RuntimeError('V10 runtime not initialized')
-        if not paused:
-            self.mount.check()
-            if not self.allow_sync:raise ValueError('Sync rollout is not enabled')
-        await self.control.set_paused(paused)
-        return await self.control.paused()
+        async with self.remote_control_lock:
+            if not paused:
+                self.mount.check()
+                if not self.allow_sync:raise ValueError('Sync rollout is not enabled')
+                remote=await self.remote_status()
+                if remote['state'] in ('manual_pause','unavailable'):
+                    raise ValueError('Remote request gate is paused or unavailable; review its status before resuming sync')
+            await self.control.set_paused(paused)
+            return await self.control.paused()
+
+    async def acknowledge_remote_pause(self,reason):
+        """Operator has independently resolved the condition. Clear only local
+        latch; sync remains paused, and no upstream request is sent."""
+        self._ready()
+        async with self.remote_control_lock:
+            if not await self.control.paused():raise ValueError('Pause sync before acknowledging remote protection')
+            aq=await self.archive_worker.queue.status()
+            pq=await self.public_tasks.status() if self.public_tasks else {}
+            active=self.monitor.snapshot()['active']
+            if aq['running'] or pq.get('running') or any(not t['worker'].startswith('compression') for t in active):
+                raise ValueError('Wait for in-flight remote tasks to drain')
+            limiter=self.primary_limiter
+            if limiter is None:raise ValueError('No remote limiter configured')
+            if not await limiter.acknowledge_pause(reason):
+                raise ValueError('Remote pause state changed; refresh status before acknowledging')
+            return await self.remote_status()
 
     async def set_compression_paused(self,paused):
         if not self.initialized:raise RuntimeError('V10 runtime not initialized')
@@ -133,7 +205,7 @@ class V10Runtime:
 
     async def sync_tick(self):
         self._ready()
-        if not self.allow_sync or await self.control.paused():return 0
+        if not self.allow_sync or await self.control.paused() or not await self.remote_ready():return 0
         pressure=await self.watermark.state()
         if pressure['draining']:
             self.producer_idle=False
@@ -143,7 +215,7 @@ class V10Runtime:
         dispatched=0
         self.producer_idle=False
         for sid in ids:
-            if self.stop_event.is_set() or await self.control.paused():break
+            if self.stop_event.is_set() or await self.control.paused() or not await self.remote_ready():break
             if (await self.watermark.state())['draining']:break
             update(phase="sync", account_id=self.account_id, subscription_id=sid)
             try:
@@ -157,12 +229,21 @@ class V10Runtime:
                     if result=='full':break
                     continue
                 if primary_count>=8:break
+                if await self.auth_cooldown(self.archive_worker.client):continue
                 primary_count+=1
                 result=await self.sync.step(sid,role=role) if self.public_tasks else await self.sync.step(sid)
                 self.monitor.finish("sync", result)
-            except (PixivAuthError,PixivAuthenticationUnavailableError) as exc:
+            except (PixivRemotePausedError,PixivRequestGateUnavailableError,PixivRateLimitedError) as exc:
                 self.monitor.finish("sync", exc=exc)
-                await self.control.set_paused(True)
+                break
+            except PixivAuthenticationUnavailableError as exc:
+                self.monitor.finish("sync", exc=exc)
+                # The account cooldown and subscription backoff bound retries.
+                # Public helper work remains eligible.
+                continue
+            except PixivAuthError as exc:
+                self.monitor.finish("sync", exc=exc)
+                await self.control.set_paused(True,reason='authentication_failed')
                 break
             except Exception as exc:
                 self.monitor.finish('sync', exc=exc)
@@ -170,7 +251,7 @@ class V10Runtime:
         return dispatched+primary_count
 
     async def public_tick(self):
-        if not self.public_tasks or await self.control.paused():return None
+        if not self.public_tasks or await self.control.paused() or not await self.remote_ready():return None
         # Drain runnable archive work before further discovery adds more.
         if (await self.watermark.state())['draining']:return None
         job=await self.public_tasks.claim()
@@ -192,10 +273,12 @@ class V10Runtime:
             else:
                 await self.public_tasks.finish(job)
             return result
-        except (PixivAuthError,PixivAuthenticationUnavailableError):
-            # Only a primary confirmation can propagate these; helper auth
-            # failures are wrapped by the shared account pool.
-            await self.control.set_paused(True)
+        except (PixivRemotePausedError,PixivRequestGateUnavailableError,PixivRateLimitedError,PixivAuthenticationUnavailableError):
+            await self.public_tasks.defer(job,60000)
+            raise
+        except PixivAuthError:
+            # Only primary confirmation errors may escape the helper pool.
+            await self.control.set_paused(True,reason='authentication_failed')
             await self.public_tasks.defer(job,60000)
             raise
         except Exception:
@@ -210,7 +293,7 @@ class V10Runtime:
 
     async def consumer_tick(self):
         self._ready()
-        if not self.allow_sync or await self.control.paused():return None
+        if not self.allow_sync or await self.control.paused() or not await self.remote_ready():return None
         pressure=await self.watermark.state()
         self.consumer_rotation+=1
         if not pressure['draining'] and self.consumer_rotation%2==0:
@@ -222,13 +305,13 @@ class V10Runtime:
 
     async def recheck_tick(self):
         self._ready()
-        if not self.allow_sync or await self.control.paused() or time.monotonic()<self.next_recheck_tick:return None
+        if not self.allow_sync or await self.control.paused() or not await self.remote_ready() or time.monotonic()<self.next_recheck_tick:return None
         self.next_recheck_tick=time.monotonic()+60
         return await self.rechecks.dispatch()
 
     async def archive_tick(self):
         self._ready()
-        if not self.allow_sync:return None
+        if not self.allow_sync or not await self.remote_ready():return None
         return await self.archive_worker.run_one()
 
     async def compression_tick(self):
@@ -267,7 +350,7 @@ class V10Runtime:
 
     async def profile_backfill_tick(self):
         self._ready()
-        if not self.allow_sync or self.profiles is None or await self.control.paused():return None
+        if not self.allow_sync or self.profiles is None or await self.control.paused() or not await self.remote_ready():return None
         key=PROFILE_CURSOR
         lock_key=key+':lock'
         token=uuid.uuid4().hex
@@ -295,8 +378,10 @@ class V10Runtime:
                         result=queued
                     else:
                         result=await self.profiles.refresh(ids[0])
-                except (PixivAuthError,PixivAuthenticationUnavailableError):
-                    await self.control.set_paused(True)
+                except (PixivRemotePausedError,PixivRequestGateUnavailableError,PixivRateLimitedError,PixivAuthenticationUnavailableError):
+                    return None
+                except PixivAuthError:
+                    await self.control.set_paused(True,reason='authentication_failed')
                     return None
                 except Exception as exc:
                     # Missing profile remains discoverable in the next pass.
@@ -343,10 +428,13 @@ class V10Runtime:
     async def monitoring(self, limit=30):
         snapshot=self.monitor.snapshot()
         snapshot["recent"]=await self.monitor.history(self.redis)
-        accounts=[{"account_id": self.account_id, "role": "primary", "auth_cooldown": None}]
-        for slot in (self.archive_worker.auxiliary.slots if self.archive_worker.auxiliary else []):
-            accounts.append({"account_id":slot.account_id,"role":"auxiliary",
-                             "auth_cooldown":round(max(0,slot.retry_after-time.monotonic()),1)})
+        remote=await self.remote_status()
+        primary_auth=await self.auth_cooldown(self.archive_worker.client)
+        accounts=[{"account_id":self.account_id,"role":"primary","auth_cooldown":primary_auth}]
+        accounts.extend(await self.auxiliary_auth_status())
+        snapshot["remote_requests"]=remote
+        snapshot["sync_state"]=await self.sync_state(remote,primary_auth)
+        snapshot["sync_pause_reason"]=await self.control.reason()
         for account in accounts:
             account["tasks"]=[row for row in snapshot["active"] if row.get("account_id")==account["account_id"]]
         snapshot["accounts"]=accounts
@@ -361,13 +449,19 @@ class V10Runtime:
         except ArchiveStorageError:mounted=False
         secondary=await check_download(self.archive_worker.disk,self.mount.root,self.secondary_gate,
             work_type='illust',discovery_type='related_follow')
-        return {'secondary_images_enabled':self.archive_worker.disk.secondary_images_ready,
+        remote=await self.remote_status()
+        primary_auth=await self.auth_cooldown(self.archive_worker.client)
+        auxiliary=self.archive_worker.auxiliary.status() if self.archive_worker.auxiliary else {'configured':0,'busy':0,'auth_cooldown':0}
+        auxiliary['auth_cooldown']=sum(bool(a['auth_cooldown']) for a in await self.auxiliary_auth_status())
+        return {'remote_requests':remote,'sync_state':await self.sync_state(remote,primary_auth),
+                'sync_pause_reason':await self.control.reason(),'primary_auth_cooldown':primary_auth,
+                'secondary_images_enabled':self.archive_worker.disk.secondary_images_ready,
                 'secondary_images_ready':mounted and self.initialized and secondary.allowed,
                 'secondary_images_reason':secondary.reason if mounted else 'mount_unavailable',
                 'initialized':self.initialized,'archive_mounted':mounted,'sync_paused':await self.control.paused(),
                 'archive_queue':await self.archive_worker.queue.status(),'public_queue':await self.public_tasks.status() if self.public_tasks else None,
                 'producer':{**await self.watermark.state(),'idle':self.producer_idle},'compression_queue':await self.compression.queue.status(),
-                'auxiliary_accounts':self.archive_worker.auxiliary.status() if self.archive_worker.auxiliary else {'configured':0,'busy':0,'auth_cooldown':0},
+                'auxiliary_accounts':auxiliary,
                 'sync_rollout_enabled':self.allow_sync,'compression_rollout_enabled':self.allow_compression,'original_reclaim_enabled':self.compression.allow_reclaim,'workers_running':len([t for t in self.tasks if not t.done()])}
 
 

@@ -15,6 +15,7 @@ from app.queues.compression import CLAIM, RENEW, FINISH, DEFER
 from app.repositories.v10_archive import namespace
 
 PAUSE_KEY = 'pixiv:v10:{sync}:paused'
+PAUSE_REASON_KEY = 'pixiv:v10:{sync}:pause-reason'
 ENQUEUE = '''
 if redis.call('GET',KEYS[8])~='0' then return 'paused' end
 local id=ARGV[1]
@@ -70,10 +71,20 @@ class SyncControl:
     async def paused(self):
         return decode(await self.redis.get(PAUSE_KEY)) != '0'
 
-    async def set_paused(self, paused: bool):
+    async def reason(self):
+        if not await self.paused():return None
+        return decode(await self.redis.get(PAUSE_REASON_KEY)) or 'operator_pause'
+
+    async def set_paused(self, paused: bool, *, reason='operator_pause'):
         if type(paused) is not bool:
             raise ValueError('Expected boolean pause state')
-        await self.redis.set(PAUSE_KEY, '1' if paused else '0')
+        if reason not in ('operator_pause','authentication_failed','account_mismatch'):
+            raise ValueError('Invalid sync pause reason')
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.set(PAUSE_KEY, '1' if paused else '0')
+            if paused:pipe.set(PAUSE_REASON_KEY, reason)
+            else:pipe.delete(PAUSE_REASON_KEY)
+            await pipe.execute()
 
 
 @dataclass(frozen=True)

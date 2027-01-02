@@ -5,7 +5,7 @@ import logging
 from dataclasses import dataclass
 
 from app.core.errors import (ArchiveStorageError,PixivAuthError,PixivAuthenticationError,
-    PixivAuthenticationUnavailableError,PixivNotFoundError,PixivRestrictedError,
+    PixivAuthenticationUnavailableError,PixivRemotePausedError,PixivRequestGateUnavailableError,PixivRateLimitedError,PixivNotFoundError,PixivRestrictedError,
     PixivUnavailableError,PrimaryArchiveRequired,is_retryable_archive_error)
 from app.models.v10 import Author
 from app.services.v10_download_admission import check_download
@@ -89,7 +89,7 @@ class ArchiveWorker:
         try:
             if claim.account_id!=self.account:
                 # New deployment/account must never consume stale private jobs.
-                await self.control.set_paused(True)
+                await self.control.set_paused(True,reason='account_mismatch')
                 return await defer('account_mismatch')
             if await self.control.paused():return await defer('paused')
             try:self.mount.check()
@@ -174,9 +174,13 @@ class ArchiveWorker:
             return WorkerResult(result.outcome if await self.queue.finish(claim) else 'lease_lost')
         except Deferred as exc:
             return await defer(str(exc))
-        except (PixivAuthError,PixivAuthenticationUnavailableError):
-            await self.control.set_paused(True)
+        except (PixivRemotePausedError,PixivRequestGateUnavailableError,PixivRateLimitedError):
+            return await defer('remote_requests_paused')
+        except PixivAuthenticationUnavailableError:
             return await defer('authentication_unavailable')
+        except PixivAuthError:
+            await self.control.set_paused(True,reason='authentication_failed')
+            return await defer('authentication_failed')
         except (PixivNotFoundError,PixivRestrictedError) as exc:
             # Primary account was bound before the remote operation.
             return await terminal('suspected_missing' if isinstance(exc,PixivNotFoundError) else 'restricted',

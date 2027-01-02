@@ -76,6 +76,7 @@ def test_documented_v10_http_contract_and_openapi_security():
         '/api/sync/status':{'get'},
         '/api/sync/pause':{'post'},
         '/api/sync/resume':{'post'},
+        '/api/sync/remote/acknowledge':{'post'},
         '/api/sync/authors/{author_id}':{'get'},
         '/api/sync/authors/{author_id}/{restrict}':{'patch'},
         '/api/resources':{'get'},

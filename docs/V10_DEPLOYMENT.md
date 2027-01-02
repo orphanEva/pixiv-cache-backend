@@ -411,7 +411,15 @@ unchanged and remains incompatible with the retired V9 HTTP operations.
 A positive-pacing limiter without an explicitly injected Redis client now
 fails closed: no implicit localhost Redis DB 0 connector remains. Production
 uses only the validated V10 Redis URL. Existing primary/helper global
-rate-limit buckets and authentication cooldown semantics are unchanged.
+rate-limit buckets remain unchanged. Local request-gate rejection and upstream
+rate limits no longer generate false account authentication failures. A verification
+challenge remains a persistent global latch; remote task admission stops until
+an operator has resolved the external condition and acknowledges the matching
+local latch through the control API. Acknowledgement does not send any request,
+clear cooldowns, or resume sync. Transient authentication failures use account
+cooldown and subscription/job backoff rather than permanently pausing the
+whole deployment; real primary credential/identity failures still pause sync.
+Compression is independent of remote admission.
 
 Legacy backup freeze/writer classes are removed. ArchiveService binds a
 task-local V10 writer fence while holding the existing Redis work lease

@@ -40,6 +40,18 @@ class PixivUnavailableError(PixivRemoteError):
     status_code = 503
 
 
+class PixivRemotePausedError(PixivUnavailableError):
+    """Local request gate stopped remote requests; not an account failure."""
+
+
+class PixivRateLimitedError(PixivUnavailableError):
+    """Upstream rate limit, governed by the shared request cooldown."""
+
+
+class PixivRequestGateUnavailableError(PixivUnavailableError):
+    """Local request limiter could not safely admit a request."""
+
+
 class PixivAuthenticationError(PixivAuthError):
     """Credential or configured identity failure, not a work denial."""
 

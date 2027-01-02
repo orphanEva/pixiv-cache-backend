@@ -60,9 +60,27 @@ Swagger 的 Authorize 使用 `X-API-Key`。健康检查之外的业务路由全�
 | GET /api/monitor | 实际执行账号、实时任务、各队列前 30 条及近期记录（limit 1–100） |
 | GET /api/sync/status | 同步/压缩队列、挂载、开关、辅助账号数量、间接图片放行原因 |
 | POST /api/sync/pause | 暂停新同步/归档消费，正在进行的工作按现有安全边界收尾 |
-| POST /api/sync/resume | 恢复同步；配置禁用或挂载不合格时 409 |
+| POST /api/sync/resume | 恢复同步；配置禁用、挂载不合格或远端保护暂停时 409 |
+| POST /api/sync/remote/acknowledge | 人工确认远端暂停已处理后撤销本地标记；必须先暂停同步、等待任务收尾；不清冷却、不恢复同步 |
 | GET /api/sync/authors/{author_id} | 当前作者本地订阅策略 |
 | PATCH /api/sync/authors/{author_id}/{restrict} | 修改作者本地订阅策略 |
+
+同步状态与监控新增 `remote_requests`（state、reason、shared_cooldown_ms、
+account_cooldown_ms、cooldown_ms）、`sync_state` 和 `sync_pause_reason`。
+状态区分 running、user_paused、rate_limited、auth_cooldown、auth_failed、
+challenge_paused、remote_paused、remote_unavailable 和 disabled。账号冷却
+由各自 Redis TTL 与辅助账号运行时退避共同计算；未知主账号状态返回 null。
+全局保护暂停时停止新远端任务，压缩继续独立运行。临时认证冷却不触发全局
+永久暂停；真实主账号凭证或身份错误仍安全暂停。
+
+仅在通过官方方式处理远端验证并确认限制解除后，操作员可以提交：
+```json
+{"reason":"challenge","reviewed":true}
+```
+到 `POST /api/sync/remote/acknowledge`。reason 必须匹配当前本地暂停
+原因（challenge 或 operator_pause）。此 API 不发起远端请求，不清除
+共享或账号冷却，不自动恢复同步，不会绕过网站验证。操作员需另行调用
+sync/resume。当前原因不符、同步未暂停或在途任务未收尾均返回 409。
 
 GET author sync 返回 author_id 以及 subscriptions 数组，每条包含
 restrict_mode、enabled、include_novel、include_illust、editable、

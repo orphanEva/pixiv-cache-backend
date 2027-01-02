@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 from app.core.config import get_settings
-from app.core.errors import PixivUnavailableError, PixivAuthenticationUnavailableError
+from app.core.errors import (PixivUnavailableError, PixivAuthenticationUnavailableError,
+                             PixivRemotePausedError, PixivRequestGateUnavailableError)
 
 
 def rate_limit_payload(payload) -> bool:
@@ -160,9 +161,9 @@ class PixivRateLimiter:
                 ))
             except Exception:
                 # Do not silently send an unthrottled burst when Redis is down.
-                raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
+                raise PixivRequestGateUnavailableError('Pixiv request limiter is unavailable') from None
             if delay_ms < 0:
-                raise PixivUnavailableError('Pixiv remote requests manually paused; operator review required')
+                raise PixivRemotePausedError('Pixiv remote requests manually paused; operator review required')
             if delay_ms == 0:
                 return
             await asyncio.sleep(min(delay_ms / 1000, 1.0))
@@ -219,6 +220,20 @@ class PixivRateLimiter:
         except Exception:
             raise PixivUnavailableError('Pixiv request limiter is unavailable') from None
 
+    async def acknowledge_pause(self, expected_reason: str) -> bool:
+        # Operator-reviewed removal of this local marker only. Never clear
+        # cooldowns or make an upstream request, and reject a changed reason.
+        if expected_reason not in {'challenge', 'operator_pause'}:
+            raise ValueError('Unknown pause reason')
+        script = """
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        return redis.call('DEL', KEYS[1])
+        """
+        try:
+            return bool(await self._redis().eval(script, 1, self.global_key + ':manual_pause', expected_reason))
+        except Exception:
+            raise PixivRequestGateUnavailableError('Pixiv request limiter is unavailable') from None
+
     async def status(self) -> dict:
         try:
             async with self._redis().pipeline(transaction=True) as pipe:
@@ -226,6 +241,7 @@ class PixivRateLimiter:
                 pipe.pttl(self.global_key + ':cooldown')
                 pipe.pttl(self.key + ':cooldown')
                 pause, global_ttl, local_ttl = await pipe.execute()
+            if isinstance(pause,bytes):pause=pause.decode()
             return {"state": "manual_pause" if pause else "cooldown" if max(global_ttl, local_ttl) > 0 else "ready",
                     "reason": pause if pause in {"challenge", "operator_pause"} else None,
                     "cooldown_ms": max(0, global_ttl, local_ttl),

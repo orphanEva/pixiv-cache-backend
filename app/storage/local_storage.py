@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx
 
 from app.core.config import get_settings
-from app.core.errors import ArchiveMaintenanceError, ArchiveStorageError, PixivUnavailableError
+from app.core.errors import ArchiveMaintenanceError, ArchiveStorageError, PixivUnavailableError, PixivRemotePausedError
 from app.storage.v10_writer_guard import get_current_writer, require_writer_alive
 from app.core.pixiv_rate_limit import PixivRateLimiter, response_is_challenge
 from app.models.work import WorkType
@@ -627,7 +627,8 @@ class LocalStorage:
     async def _download_response(self, response: httpx.Response) -> None:
         if response_is_challenge(response):
             await self.rate_limiter.pause('challenge')
-            raise PixivUnavailableError('Pixiv verification challenge; operator review required')
+            logger.warning('pixiv_remote_challenge source=download')
+            raise PixivRemotePausedError('Pixiv verification challenge; operator review required')
         if response.status_code == 429:
             await self.rate_limiter.penalize(response.headers.get("Retry-After"))
 

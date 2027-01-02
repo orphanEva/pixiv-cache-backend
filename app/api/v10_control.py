@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Path
 from pydantic import BaseModel, ConfigDict, StrictBool, model_validator
 
 from app.api.v10_auth import require_api_key
-from app.core.errors import ArchiveStorageError
+from app.core.errors import ArchiveStorageError, PixivUnavailableError
 from app.repositories.v10_archive import V10Conflict
 
 
@@ -19,6 +19,12 @@ class AuthorSyncPatch(BaseModel):
         if not self.model_fields_set or any(getattr(self,k) is None for k in self.model_fields_set):
             raise ValueError("Provide at least one boolean preference, without null")
         return self
+
+
+class RemotePauseAcknowledgment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Literal["challenge","operator_pause"]
+    reviewed: StrictBool
 
 
 def make_control_router(runtime, api_key):
@@ -42,6 +48,13 @@ def make_control_router(runtime, api_key):
     async def resume():
         try:return {'paused':await runtime.set_sync_paused(False)}
         except (ArchiveStorageError,ValueError) as exc:raise HTTPException(409,str(exc)) from exc
+
+    @ops.post('/api/sync/remote/acknowledge',tags=['sync'])
+    async def acknowledge_remote_pause(body: RemotePauseAcknowledgment):
+        if not body.reviewed:
+            raise HTTPException(409,'Operator review required before acknowledging remote pause')
+        try:return await runtime.acknowledge_remote_pause(body.reason)
+        except (ArchiveStorageError,ValueError,PixivUnavailableError) as exc:raise HTTPException(409,str(exc)) from exc
 
     @ops.get('/api/sync/authors/{author_id}',tags=['sync'])
     async def author_sync(author_id: str=Path(pattern=r'^[1-9][0-9]{0,31}$')):
